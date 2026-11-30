@@ -43,9 +43,12 @@ internal class TranslationUpdateManager(
                 "No newer translation package: remote=${release.version}, installed=${request.installedVersion}"
             )
         }
+        if (request.automatic && release.sha256 == null) {
+            throw TranslationProtocolException("Automatic updates require a published SHA-256")
+        }
 
         logInfo("Downloading GitHub translation package version=${release.version}")
-        val archive = TranslationPackageDownloader(transport).download(
+        val archive = TranslationPackageDownloader(transport, maxAttempts = if (request.automatic) 1 else 3).download(
             DownloadRequest(
                 url = release.assetUrl,
                 version = release.version.toString(),
@@ -342,10 +345,12 @@ internal interface HttpTransport {
  *
  * @param connectTimeoutMillis 建立连接的超时时间（毫秒）。
  * @param readTimeoutMillis 下载或读取 API 响应的超时时间（毫秒）。
+ * @param maxReadTimeoutMillis 读取超时的上限，也适用于单次请求指定的超时。
  */
 internal class UrlConnectionHttpTransport(
     private val connectTimeoutMillis: Int = 15_000,
-    private val readTimeoutMillis: Int = 300_000
+    private val readTimeoutMillis: Int = 300_000,
+    private val maxReadTimeoutMillis: Int = Int.MAX_VALUE
 ) : HttpTransport {
     /**
      * 使用系统网络栈执行请求，并把响应流所有权交给调用方。
@@ -364,7 +369,7 @@ internal class UrlConnectionHttpTransport(
                 instanceFollowRedirects = false
                 requestMethod = request.method
                 connectTimeout = connectTimeoutMillis
-                readTimeout = request.readTimeoutMillis ?: readTimeoutMillis
+                readTimeout = minOf(request.readTimeoutMillis ?: readTimeoutMillis, maxReadTimeoutMillis)
                 request.headers.forEach { (name, value) -> setRequestProperty(name, value) }
                 if (request.body != null) {
                     doOutput = true
@@ -406,7 +411,8 @@ internal data class InstallGitHubReleaseRequest(
     val releaseUrl: String,
     val downloadCacheRoot: Path,
     val patchCacheRoot: Path,
-    val installedVersion: Long? = null
+    val installedVersion: Long? = null,
+    val automatic: Boolean = false
 )
 
 /** 描述 GitHub 归档下载地址、版本、校验值和缓存位置。 */
