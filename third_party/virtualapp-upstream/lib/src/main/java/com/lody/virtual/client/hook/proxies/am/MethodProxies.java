@@ -165,7 +165,15 @@ class MethodProxies {
     }
 
     private static boolean isTrustedFirebaseAuthBrowserIntent(Intent intent) {
-        if (intent == null || intent.getComponent() != null || intent.getPackage() != null) {
+        if (intent == null) {
+            return false;
+        }
+        String pkg = intent.getPackage();
+        if (pkg != null && VirtualCore.get().isAppInstalled(pkg)) {
+            return false;
+        }
+        ComponentName cmp = intent.getComponent();
+        if (cmp != null && VirtualCore.get().isAppInstalled(cmp.getPackageName())) {
             return false;
         }
         Uri data = intent.getData();
@@ -950,13 +958,28 @@ class MethodProxies {
                 }
                 boolean trustedAuthBrowser = isTrustedFirebaseAuthBrowserIntent(intent);
                 if (shouldIsolateHostActivitiesForLimbus() && !trustedAuthBrowser) {
-                    Log.i("LimbusVA", "Block unresolved host activity lookup for Limbus: "
-                            + describeIntentForLog(intent));
+                    if (Intent.ACTION_VIEW.equals(intent.getAction())) {
+                        ContainerDiagnosticLog.warn(
+                                "LimbusVA",
+                                "Block unresolved ACTION_VIEW host activity for Limbus url="
+                                        + describeSanitizedUrlForLog(intent)
+                                        + " pkg=" + intent.getPackage()
+                                        + " cmp=" + intent.getComponent()
+                        );
+                    } else {
+                        Log.i("LimbusVA", "Block unresolved host activity lookup for Limbus: "
+                                + describeIntentForLog(intent));
+                    }
                     return ActivityManagerCompat.START_INTENT_NOT_RESOLVED;
                 }
                 if (trustedAuthBrowser) {
-                    Log.i("LimbusVA", "Route trusted Firebase Auth intent to built-in OAuth browser url="
-                            + describeSanitizedUrlForLog(intent));
+                    ContainerDiagnosticLog.info(
+                            "LimbusVA",
+                            "Route trusted Firebase Auth intent to built-in OAuth browser url="
+                                    + describeSanitizedUrlForLog(intent)
+                                    + " origPkg=" + intent.getPackage()
+                                    + " origCmp=" + intent.getComponent()
+                    );
                     Intent oauthBrowserIntent = new Intent(Intent.ACTION_VIEW, intent.getData());
                     oauthBrowserIntent.setClassName(
                             getHostPkg(),
@@ -2459,33 +2482,66 @@ class MethodProxies {
                     if (config == null) {
                         return null;
                     }
-                    args[nameIdx] = StubManifest.getStubAuthority(config.vpid, config.is64Bit);
+                    String stubAuthority = StubManifest.getStubAuthority(config.vpid, config.is64Bit);
+                    args[nameIdx] = stubAuthority;
                     Object holder = method.invoke(who, args);
                     if (holder == null) {
                         return null;
                     }
                     if (BuildCompat.isOreo()) {
-                        IInterface provider = ContentProviderHolderOreo.provider.get(holder);
-                        if (provider != null) {
+                        IInterface shadowProvider = ContentProviderHolderOreo.provider.get(holder);
+                        IInterface provider = shadowProvider;
+                        if (shadowProvider != null) {
                             provider = sameProcess
                                     ? VClient.get().acquireLocalProviderClient(info)
-                                    : VActivityManager.get().acquireProviderClient(userId, info, getVUid(), android.os.Process.myPid(), getAppPkg());
+                                    : VActivityManager.get().acquireProviderClient(
+                                            userId,
+                                            info,
+                                            getVUid(),
+                                            android.os.Process.myPid(),
+                                            getAppPkg(),
+                                            shadowProvider,
+                                            stubAuthority
+                                    );
                         }
                         if (provider == null) {
                             VLog.e("VActivityManager", "acquireProviderClient fail: " + name);
+                            ContainerDiagnosticLog.warn(
+                                    "LimbusVA",
+                                    "GetContentProvider acquireProviderClient fail authority=" + name
+                                            + " targetProcess=" + info.processName
+                                            + " sameProcess=" + sameProcess
+                                            + " stub=" + stubAuthority
+                            );
                             return null;
                         }
                         ContentProviderHolderOreo.provider.set(holder, provider);
                         ContentProviderHolderOreo.info.set(holder, info);
                     } else {
-                        IInterface provider = IActivityManager.ContentProviderHolder.provider.get(holder);
-                        if (provider != null) {
+                        IInterface shadowProvider = IActivityManager.ContentProviderHolder.provider.get(holder);
+                        IInterface provider = shadowProvider;
+                        if (shadowProvider != null) {
                             provider = sameProcess
                                     ? VClient.get().acquireLocalProviderClient(info)
-                                    : VActivityManager.get().acquireProviderClient(userId, info, getVUid(), android.os.Process.myPid(), getAppPkg());
+                                    : VActivityManager.get().acquireProviderClient(
+                                            userId,
+                                            info,
+                                            getVUid(),
+                                            android.os.Process.myPid(),
+                                            getAppPkg(),
+                                            shadowProvider,
+                                            stubAuthority
+                                    );
                         }
                         if (provider == null) {
                             VLog.e("VActivityManager", "acquireProviderClient fail: " + name);
+                            ContainerDiagnosticLog.warn(
+                                    "LimbusVA",
+                                    "GetContentProvider acquireProviderClient fail authority=" + name
+                                            + " targetProcess=" + info.processName
+                                            + " sameProcess=" + sameProcess
+                                            + " stub=" + stubAuthority
+                            );
                             return null;
                         }
                         IActivityManager.ContentProviderHolder.provider.set(holder, provider);

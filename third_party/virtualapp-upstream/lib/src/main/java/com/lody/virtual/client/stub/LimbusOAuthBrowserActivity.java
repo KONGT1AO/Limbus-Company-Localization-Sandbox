@@ -15,17 +15,21 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.webkit.CookieManager;
+import android.webkit.SslErrorHandler;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.net.http.SslError;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import com.lody.virtual.client.ipc.VActivityManager;
 import com.lody.virtual.helper.compat.LimbusAuthenticationCompat;
+import com.lody.virtual.helper.utils.ContainerDiagnosticLog;
 
 /**
  * 宿主内置的 Firebase Auth / Apple OAuth 授权浏览器页面。
@@ -56,9 +60,13 @@ public final class LimbusOAuthBrowserActivity extends Activity {
                 initialUri.getScheme(),
                 initialUri.getHost(),
                 initialUri.getPath())) {
-            Log.w(TAG, "Reject untrusted OAuth browser initial uri scheme="
-                    + (initialUri == null ? null : initialUri.getScheme())
-                    + " host=" + (initialUri == null ? null : initialUri.getHost()));
+            ContainerDiagnosticLog.warn(
+                    TAG,
+                    "Reject untrusted OAuth browser initial uri scheme="
+                            + (initialUri == null ? null : initialUri.getScheme())
+                            + " host=" + (initialUri == null ? null : initialUri.getHost())
+                            + " path=" + (initialUri == null ? null : initialUri.getPath())
+            );
             finish();
             return;
         }
@@ -171,6 +179,43 @@ public final class LimbusOAuthBrowserActivity extends Activity {
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
                 return handleNavigationUrl(url);
             }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                super.onPageFinished(view, url);
+                if (url != null && !url.isEmpty()) {
+                    ContainerDiagnosticLog.info(
+                            TAG,
+                            "LimbusOAuthBrowserActivity pageFinished url=" + sanitizeUrlForLog(url)
+                    );
+                }
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                super.onReceivedError(view, request, error);
+                if (request == null || request.isForMainFrame()) {
+                    Uri failingUri = request == null ? null : request.getUrl();
+                    ContainerDiagnosticLog.warn(
+                            TAG,
+                            "LimbusOAuthBrowserActivity mainFrame error code="
+                                    + (error == null ? -1 : error.getErrorCode())
+                                    + " desc=" + (error == null ? null : error.getDescription())
+                                    + " url=" + (failingUri == null ? null : sanitizeUrlForLog(failingUri.toString()))
+                    );
+                }
+            }
+
+            @Override
+            public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+                ContainerDiagnosticLog.warn(
+                        TAG,
+                        "LimbusOAuthBrowserActivity sslError primaryError="
+                                + (error == null ? -1 : error.getPrimaryError())
+                                + " url=" + (error == null ? null : sanitizeUrlForLog(error.getUrl()))
+                );
+                super.onReceivedSslError(view, handler, error);
+            }
         });
 
         LinearLayout.LayoutParams webLp = new LinearLayout.LayoutParams(
@@ -178,8 +223,11 @@ public final class LimbusOAuthBrowserActivity extends Activity {
         root.addView(webView, webLp);
         setContentView(root);
 
-        Log.i(TAG, "LimbusOAuthBrowserActivity loading url="
-                + initialUri.getScheme() + "://" + initialUri.getHost() + initialUri.getPath());
+        ContainerDiagnosticLog.info(
+                TAG,
+                "LimbusOAuthBrowserActivity loading url="
+                        + initialUri.getScheme() + "://" + initialUri.getHost() + initialUri.getPath()
+        );
         webView.loadUrl(initialUri.toString());
     }
 
@@ -256,14 +304,29 @@ public final class LimbusOAuthBrowserActivity extends Activity {
         }
 
         int result = VActivityManager.get().startActivity(virtualIntent, LIMBUS_USER_ID);
-        Log.i(TAG, "LimbusOAuthBrowserActivity forwarded callback scheme="
-                + callbackUri.getScheme() + " target=" + targetActivity
-                + " extraKeys=" + copiedKeys + " result=" + result);
+        ContainerDiagnosticLog.info(
+                TAG,
+                "LimbusOAuthBrowserActivity forwarded callback scheme="
+                        + callbackUri.getScheme() + " target=" + targetActivity
+                        + " extraKeys=" + copiedKeys + " result=" + result
+        );
         // 延后 150ms 关闭授权页，确保跨进程 scheduleNewIntent 严格在目标页 onResume 之前送达。
         if (webView != null) {
             webView.postDelayed(this::finish, 150L);
         } else {
             finish();
+        }
+    }
+
+    private static String sanitizeUrlForLog(String rawUrl) {
+        if (rawUrl == null || rawUrl.isEmpty()) {
+            return "null";
+        }
+        try {
+            Uri parsed = Uri.parse(rawUrl);
+            return parsed.getScheme() + "://" + parsed.getHost() + (parsed.getPath() == null ? "" : parsed.getPath());
+        } catch (Throwable ignored) {
+            return "<unparseable>";
         }
     }
 

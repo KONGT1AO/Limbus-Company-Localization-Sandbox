@@ -68,5 +68,22 @@ class ProviderAcquirePolicyTest {
         assertTrue(ProviderAcquirePolicy.BIND_APPLICATION_TIMEOUT_MS in 5_000L..30_000L)
         assertTrue(ProviderAcquirePolicy.PROCESS_INIT_TIMEOUT_MS in 5_000L..30_000L)
         assertTrue(ProviderAcquirePolicy.LOCAL_PROVIDER_INSTALL_TIMEOUT_MS in 1_000L..15_000L)
+        // 跨进程总超时必须严格低于 Android 5000ms 输入事件 ANR 阈值
+        assertTrue(ProviderAcquirePolicy.CROSS_PROCESS_PROVIDER_ACQUIRE_TIMEOUT_MS in 500L..3_000L)
+        assertTrue(
+            ProviderAcquirePolicy.SHADOW_DIRECT_ACQUIRE_TIMEOUT_MS
+                    <= ProviderAcquirePolicy.CROSS_PROCESS_PROVIDER_ACQUIRE_TIMEOUT_MS
+        )
+        assertTrue(
+            ProviderAcquirePolicy.SERVER_PROVIDER_ACQUIRE_TIMEOUT_MS
+                    <= ProviderAcquirePolicy.CROSS_PROCESS_PROVIDER_ACQUIRE_TIMEOUT_MS
+        )
+    }
+
+    @Test
+    fun computesNonNegativeRemainingTimeoutBudget() {
+        assertEquals(1_250L, ProviderAcquirePolicy.computeRemainingBudgetMs(10_000L, 8_750L))
+        assertEquals(0L, ProviderAcquirePolicy.computeRemainingBudgetMs(10_000L, 10_000L))
+        assertEquals(0L, ProviderAcquirePolicy.computeRemainingBudgetMs(10_000L, 12_345L))
     }
 }

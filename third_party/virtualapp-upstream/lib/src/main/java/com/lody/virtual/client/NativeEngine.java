@@ -276,6 +276,15 @@ public class NativeEngine {
         }
     }
 
+    public static int dumpLimbusThreadBacktraces(String reason) {
+        try {
+            return nativeDumpLimbusThreadBacktraces(reason == null ? "" : reason);
+        } catch (Throwable e) {
+            VLog.e(TAG, VLog.getStackTraceString(e));
+            return 0;
+        }
+    }
+
     public static int maintainLimbusAppSealingPatches() {
         try {
             return nativeMaintainLimbusAppSealingPatches();
@@ -576,6 +585,8 @@ public class NativeEngine {
     private static native boolean nativePreloadLimbusAppSealing(String nativeLibraryDir);
 
     private static native int nativeMaintainLimbusAppSealingPatches();
+
+    private static native int nativeDumpLimbusThreadBacktraces(String reason);
 
     private static native void nativeConfigureLimbusTranslationRuntime(String activeIndexPointer);
 

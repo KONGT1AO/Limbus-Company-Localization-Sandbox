@@ -2,6 +2,7 @@ package com.lody.virtual.client.stub;
 
 import android.content.ContentProvider;
 import android.content.ContentValues;
+import android.content.pm.ProviderInfo;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
@@ -12,6 +13,7 @@ import android.os.Process;
 import com.lody.virtual.client.VClient;
 import com.lody.virtual.client.core.VirtualCore;
 import com.lody.virtual.helper.compat.BundleCompat;
+import com.lody.virtual.helper.utils.ContainerDiagnosticLog;
 import com.lody.virtual.remote.ClientConfig;
 
 /**
@@ -19,6 +21,11 @@ import com.lody.virtual.remote.ClientConfig;
  *
  */
 public class ShadowContentProvider extends ContentProvider {
+
+	public static final String METHOD_ACQUIRE_PROVIDER = "_VA_|_acquire_provider_";
+	public static final String EXTRA_PROVIDER_INFO = "_VA_|_provider_info_";
+	public static final String EXTRA_PROVIDER_BINDER = "_VA_|_provider_binder_";
+	public static final String EXTRA_PROVIDER_PID = "_VA_|_provider_pid_";
 
 	@Override
 	public boolean onCreate() {
@@ -29,6 +36,9 @@ public class ShadowContentProvider extends ContentProvider {
 	public Bundle call(String method, String arg, Bundle extras) {
 		if ("_VA_|_init_process_".equals(method)) {
 			return initProcess(extras);
+		}
+		if (METHOD_ACQUIRE_PROVIDER.equals(method)) {
+			return acquireProvider(extras);
 		}
 		return null;
 	}
@@ -42,6 +52,40 @@ public class ShadowContentProvider extends ContentProvider {
 		Bundle res = new Bundle();
 		BundleCompat.putBinder(res, "_VA_|_client_", client.asBinder());
 		res.putInt("_VA_|_pid_", Process.myPid());
+		return res;
+	}
+
+	/**
+	 * 直接在目标虚拟进程内返回已安装（或本地补装）的虚拟 Provider Binder，
+	 * 使调用方经由系统 AMS 已建立的宿主 ShadowContentProvider 通道直连，避免经 :x 二次转发在后台冻结态下挂起。
+	 */
+	private Bundle acquireProvider(Bundle extras) {
+		VirtualCore.get().waitStartup();
+		if (extras == null) {
+			return null;
+		}
+		extras.setClassLoader(ProviderInfo.class.getClassLoader());
+		ProviderInfo info = extras.getParcelable(EXTRA_PROVIDER_INFO);
+		if (info == null) {
+			return null;
+		}
+		IBinder binder = null;
+		try {
+			binder = VClient.get().acquireProviderClient(info);
+		} catch (Throwable error) {
+			ContainerDiagnosticLog.warn(
+					"LimbusVA",
+					"ShadowContentProvider.acquireProvider failed authority=" + info.authority
+							+ " process=" + info.processName
+							+ " pid=" + Process.myPid(),
+					error
+			);
+		}
+		Bundle res = new Bundle();
+		if (binder != null) {
+			BundleCompat.putBinder(res, EXTRA_PROVIDER_BINDER, binder);
+		}
+		res.putInt(EXTRA_PROVIDER_PID, Process.myPid());
 		return res;
 	}
 

@@ -2649,3 +2649,7 @@ IOUniformer::startUniformer(const char *so_path, const char *so_path_64, const c
 bool preloadLimbusAppSealing(const char *) {
     return false;
 }
+
+int dumpLimbusThreadBacktraces(const char *) {
+    return 0;
+}

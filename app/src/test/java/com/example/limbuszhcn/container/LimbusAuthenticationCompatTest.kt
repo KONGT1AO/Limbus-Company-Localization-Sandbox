@@ -242,7 +242,11 @@ class LimbusAuthenticationCompatTest {
         assertTrue(LimbusAuthenticationCompat.isTrustedFirebaseAuthBrowserUrl(
             view, "https", "limbus-company-33638194.firebaseapp.com", "/__/auth/handler"))
         assertTrue(LimbusAuthenticationCompat.isTrustedFirebaseAuthBrowserUrl(
+            view, "https", "limbus-company-33638194.firebaseapp.com", "/__/auth/handler/"))
+        assertTrue(LimbusAuthenticationCompat.isTrustedFirebaseAuthBrowserUrl(
             view, "https", "limbus-company-33638194.web.app", "/__/auth/action"))
+        assertTrue(LimbusAuthenticationCompat.isTrustedFirebaseAuthBrowserUrl(
+            view, "https", "limbus-company-33638194.web.app", "/__/auth/iframe"))
         assertTrue(LimbusAuthenticationCompat.isTrustedFirebaseAuthBrowserUrl(
             view, "https", "appleid.apple.com", "/auth/authorize"))
 
@@ -253,6 +257,8 @@ class LimbusAuthenticationCompatTest {
         assertFalse(LimbusAuthenticationCompat.isTrustedFirebaseAuthBrowserUrl(
             view, "https", "limbus-company-33638194.firebaseapp.com", "/other"))
         assertFalse(LimbusAuthenticationCompat.isTrustedFirebaseAuthBrowserUrl(
+            view, "https", "limbus-company-33638194.firebaseapp.com", "/__/auth/../other"))
+        assertFalse(LimbusAuthenticationCompat.isTrustedFirebaseAuthBrowserUrl(
             view, "https", ".firebaseapp.com", "/__/auth/handler"))
         assertFalse(LimbusAuthenticationCompat.isTrustedFirebaseAuthBrowserUrl(
             view, "https", "evil.example.com", "/__/auth/handler"))
@@ -260,16 +266,29 @@ class LimbusAuthenticationCompatTest {
             view, "https", "appleid.apple.com.evil.com", "/auth/authorize"))
     }
 
-    /** 验证无 URI 浏览器探针仅对 Firebase Auth 两个认证页面生效。 */
+    /** 验证浏览器探针放行无 URI 与 http/https 且认证页类名匹配含匿名内部类。 */
     @Test
     fun matchesOnlyFirebaseAuthActivityClassNamesForBrowserProbe() {
         assertTrue(LimbusAuthenticationCompat.isFirebaseAuthActivityClassName(
             "com.google.firebase.auth.internal.GenericIdpActivity"))
         assertTrue(LimbusAuthenticationCompat.isFirebaseAuthActivityClassName(
+            "com.google.firebase.auth.internal.GenericIdpActivity\$1"))
+        assertTrue(LimbusAuthenticationCompat.isFirebaseAuthActivityClassName(
             "com.google.firebase.auth.internal.RecaptchaActivity"))
+        assertTrue(LimbusAuthenticationCompat.isFirebaseAuthActivityClassName(
+            "com.google.firebase.auth.internal.RecaptchaActivity\$zza"))
         assertFalse(LimbusAuthenticationCompat.isFirebaseAuthActivityClassName(
             "com.unity3d.player.UnityPlayerActivity"))
         assertFalse(LimbusAuthenticationCompat.isFirebaseAuthActivityClassName(null))
+
+        val view = "android.intent.action.VIEW"
+        assertTrue(LimbusAuthenticationCompat.isFirebaseAuthBrowserProbeUrl(view, null))
+        assertTrue(LimbusAuthenticationCompat.isFirebaseAuthBrowserProbeUrl(view, ""))
+        assertTrue(LimbusAuthenticationCompat.isFirebaseAuthBrowserProbeUrl(view, "http"))
+        assertTrue(LimbusAuthenticationCompat.isFirebaseAuthBrowserProbeUrl(view, "https"))
+        assertFalse(LimbusAuthenticationCompat.isFirebaseAuthBrowserProbeUrl(view, "file"))
+        assertFalse(LimbusAuthenticationCompat.isFirebaseAuthBrowserProbeUrl(view, "tel"))
+        assertFalse(LimbusAuthenticationCompat.isFirebaseAuthBrowserProbeUrl("android.intent.action.MAIN", "https"))
     }
 
     /** 验证内置 OAuth 浏览器能精准提取 intent:// 与直连回调并剥离原版包名锁定，同时拒绝非法跳转。 */

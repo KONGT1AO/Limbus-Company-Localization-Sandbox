@@ -44,6 +44,11 @@ static jint jni_nativeMaintainLimbusAppSealingPatches(JNIEnv *env, jclass clazz)
     return maintainLimbusAppSealingPatches();
 }
 
+static jint jni_nativeDumpLimbusThreadBacktraces(JNIEnv *env, jclass clazz, jstring reason) {
+    ScopeUtfString reason_utf(reason);
+    return dumpLimbusThreadBacktraces(reason_utf.c_str());
+}
+
 static void jni_nativeConfigureLimbusTranslationRuntime(JNIEnv *env, jclass clazz,
                                                         jstring activeIndexPointer) {
     ScopeUtfString pointer(activeIndexPointer);
@@ -193,6 +198,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *_vm, void *) {
             {"nativeScanLimbusNativeSyscalls",         "(Ljava/lang/String;)V",                                       (void *) jni_nativeScanLimbusNativeSyscalls},
             {"nativePreloadLimbusAppSealing",          "(Ljava/lang/String;)Z",                                       (void *) jni_nativePreloadLimbusAppSealing},
             {"nativeMaintainLimbusAppSealingPatches",  "()I",                                                        (void *) jni_nativeMaintainLimbusAppSealingPatches},
+            {"nativeDumpLimbusThreadBacktraces",       "(Ljava/lang/String;)I",                                      (void *) jni_nativeDumpLimbusThreadBacktraces},
             {"nativeConfigureLimbusTranslationRuntime", "(Ljava/lang/String;)V",                                      (void *) jni_nativeConfigureLimbusTranslationRuntime},
             {"nativeReverseRedirectedPath",            "(Ljava/lang/String;)Ljava/lang/String;",                      (void *) jni_nativeReverseRedirectedPath},
             {"nativeGetRedirectedPath",                "(Ljava/lang/String;)Ljava/lang/String;",                      (void *) jni_nativeGetRedirectedPath},

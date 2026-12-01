@@ -77,6 +77,16 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import mirror.android.app.PendingIntentJBMR2;
 import mirror.android.app.PendingIntentO;
@@ -96,6 +106,25 @@ public class VActivityManagerService extends IActivityManager.Stub {
         }
     };
     private static final String TAG = VActivityManagerService.class.getSimpleName();
+    private static final AtomicInteger sProviderAcquireThreadSeq = new AtomicInteger(1);
+    private static final ExecutorService sProviderAcquireExecutor = new ThreadPoolExecutor(
+            0,
+            8,
+            30L,
+            TimeUnit.SECONDS,
+            new SynchronousQueue<Runnable>(),
+            new ThreadFactory() {
+                @Override
+                public Thread newThread(Runnable runnable) {
+                    Thread thread = new Thread(
+                            runnable,
+                            "vams-provider-acquire-" + sProviderAcquireThreadSeq.getAndIncrement()
+                    );
+                    thread.setDaemon(true);
+                    return thread;
+                }
+            }
+    );
     private final Object mProcessLock = new Object();
     private final List<ProcessRecord> mPidsSelfLocked = new ArrayList<>();
     private final ActivityStack mActivityStack = new ActivityStack(this);
@@ -435,14 +464,14 @@ public class VActivityManagerService extends IActivityManager.Stub {
 
 
     @Override
-    public IBinder acquireProviderClient(int userId, ProviderInfo info) {
+    public IBinder acquireProviderClient(int userId, final ProviderInfo info) {
         String processName = info.processName;
         ProcessRecord r;
         synchronized (this) {
             r = startProcessIfNeedLocked(processName, userId, info.packageName, -1, VBinder.getCallingUid(), VActivityManager.PROCESS_TYPE_PROVIDER);
         }
         if (r != null) {
-            IVClient client = r.client;
+            final IVClient client = r.client;
             if (client == null || !client.asBinder().isBinderAlive()) {
                 ContainerDiagnosticLog.warn(
                         "LimbusVA",
@@ -452,12 +481,53 @@ public class VActivityManagerService extends IActivityManager.Stub {
                 onProcessDied(r);
                 return null;
             }
+            long startMs = SystemClock.uptimeMillis();
+            Future<IBinder> future = null;
             try {
-                return client.acquireProviderClient(info);
-            } catch (Throwable e) {
+                future = sProviderAcquireExecutor.submit(new Callable<IBinder>() {
+                    @Override
+                    public IBinder call() throws Exception {
+                        return client.acquireProviderClient(info);
+                    }
+                });
+                return future.get(ProviderAcquirePolicy.SERVER_PROVIDER_ACQUIRE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException timeout) {
+                if (future != null) {
+                    future.cancel(true);
+                }
+                ContainerDiagnosticLog.warn(
+                        "LimbusVA",
+                        "VAMS.acquireProviderClient remote call timed out after "
+                                + (SystemClock.uptimeMillis() - startMs)
+                                + "ms process=" + processName
+                                + " pid=" + r.pid
+                                + " authority=" + info.authority
+                );
+            } catch (InterruptedException interrupted) {
+                if (future != null) {
+                    future.cancel(true);
+                }
+                Thread.currentThread().interrupt();
+                ContainerDiagnosticLog.warn(
+                        "LimbusVA",
+                        "VAMS.acquireProviderClient interrupted process=" + processName
+                                + " pid=" + r.pid + " authority=" + info.authority
+                );
+            } catch (ExecutionException execution) {
+                Throwable cause = execution.getCause();
                 ContainerDiagnosticLog.warn(
                         "LimbusVA",
                         "VAMS.acquireProviderClient remote call failed process=" + processName
+                                + " pid=" + r.pid + " authority=" + info.authority,
+                        cause != null ? cause : execution
+                );
+                if (!client.asBinder().isBinderAlive()) {
+                    onProcessDied(r);
+                }
+            } catch (Throwable e) {
+                ContainerDiagnosticLog.warn(
+                        "LimbusVA",
+                        "VAMS.acquireProviderClient submit/call failed process=" + processName
                                 + " pid=" + r.pid + " authority=" + info.authority,
                         e
                 );

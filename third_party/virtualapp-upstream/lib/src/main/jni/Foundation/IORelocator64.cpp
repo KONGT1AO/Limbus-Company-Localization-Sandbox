@@ -35,6 +35,7 @@
 #include <stdint.h>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <asm/mman.h>
 #include <sys/mman.h>
@@ -152,23 +153,157 @@ char *get_process_name() {
 }
 
 #if defined(__aarch64__)
+static long limbus_signal_raw_syscall6(long number,
+                                       long argument0,
+                                       long argument1,
+                                       long argument2,
+                                       long argument3,
+                                       long argument4,
+                                       long argument5) {
+    register long x0 asm("x0") = argument0;
+    register long x1 asm("x1") = argument1;
+    register long x2 asm("x2") = argument2;
+    register long x3 asm("x3") = argument3;
+    register long x4 asm("x4") = argument4;
+    register long x5 asm("x5") = argument5;
+    register long x8 asm("x8") = number;
+    asm volatile(
+            "svc #0"
+            : "+r"(x0)
+            : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
+            : "memory", "cc");
+    return x0;
+}
+
 static long limbus_signal_raw_syscall4(long number,
                                        long argument0,
                                        long argument1,
                                        long argument2,
                                        long argument3) {
-    register long x0 asm("x0") = argument0;
-    register long x1 asm("x1") = argument1;
-    register long x2 asm("x2") = argument2;
-    register long x3 asm("x3") = argument3;
-    register long x8 asm("x8") = number;
-    asm volatile(
-            "svc #0"
-            : "+r"(x0)
-            : "r"(x1), "r"(x2), "r"(x3), "r"(x8)
-            : "memory", "cc");
-    return x0;
+    return limbus_signal_raw_syscall6(number, argument0, argument1, argument2, argument3, 0, 0);
 }
+
+static inline long limbus_raw_syscall_errno6(long number,
+                                             long a0 = 0,
+                                             long a1 = 0,
+                                             long a2 = 0,
+                                             long a3 = 0,
+                                             long a4 = 0,
+                                             long a5 = 0) {
+    long ret = limbus_signal_raw_syscall6(number, a0, a1, a2, a3, a4, a5);
+    if (ret < 0 && ret >= -4095) {
+        errno = static_cast<int>(-ret);
+        return -1;
+    }
+    return ret;
+}
+
+static inline void limbus_raw_buf_append_str(char *buf, size_t cap, size_t *len, const char *s) {
+    if (s == nullptr) {
+        s = "(null)";
+    }
+    while (*s != '\0' && *len + 1 < cap) {
+        char ch = *s++;
+        if (ch == '\n' || ch == '\r') {
+            ch = ' ';
+        }
+        buf[(*len)++] = ch;
+    }
+}
+
+static inline void limbus_raw_buf_append_long(char *buf, size_t cap, size_t *len, long value) {
+    char tmp[32];
+    int pos = 0;
+    unsigned long uv = 0;
+    if (value < 0) {
+        if (*len + 1 < cap) {
+            buf[(*len)++] = '-';
+        }
+        uv = static_cast<unsigned long>(-(value + 1)) + 1UL;
+    } else {
+        uv = static_cast<unsigned long>(value);
+    }
+    do {
+        tmp[pos++] = static_cast<char>('0' + (uv % 10UL));
+        uv /= 10UL;
+    } while (uv != 0 && pos < static_cast<int>(sizeof(tmp)));
+    while (pos > 0 && *len + 1 < cap) {
+        buf[(*len)++] = tmp[--pos];
+    }
+}
+
+// 纯异步信号安全（零堆分配、零锁、纯 svc #0）记录子进程 execve 参数，
+// 供 vfork/fork 阻塞取证确认子进程是否到达 execve 及具体执行命令。
+static void limbus_record_child_execve_trace(const char *pathname,
+                                             char *const argv[],
+                                             int rewritten_args) {
+    char line[1536];
+    size_t len = 0;
+    long cur_pid = limbus_signal_raw_syscall6(__NR_getpid, 0, 0, 0, 0, 0, 0);
+    long cur_ppid = limbus_signal_raw_syscall6(__NR_getppid, 0, 0, 0, 0, 0, 0);
+    struct timespec now = {};
+    limbus_signal_raw_syscall6(__NR_clock_gettime, CLOCK_REALTIME, reinterpret_cast<long>(&now), 0, 0, 0, 0);
+    // fork/vfork 子进程的 comm 继承自发起 fork 的父进程线程，可据此确认发起线程（如 UnityMain）。
+    char origin_thread[17] = {};
+    limbus_signal_raw_syscall6(__NR_prctl, PR_GET_NAME, reinterpret_cast<long>(origin_thread), 0, 0, 0, 0);
+    origin_thread[16] = '\0';
+    limbus_raw_buf_append_str(line, sizeof(line), &len, "execve ts=");
+    limbus_raw_buf_append_long(line, sizeof(line), &len, static_cast<long>(now.tv_sec));
+    limbus_raw_buf_append_str(line, sizeof(line), &len, ".");
+    long millis = static_cast<long>(now.tv_nsec / 1000000L);
+    if (millis < 100) limbus_raw_buf_append_str(line, sizeof(line), &len, "0");
+    if (millis < 10) limbus_raw_buf_append_str(line, sizeof(line), &len, "0");
+    limbus_raw_buf_append_long(line, sizeof(line), &len, millis);
+    limbus_raw_buf_append_str(line, sizeof(line), &len, " pid=");
+    limbus_raw_buf_append_long(line, sizeof(line), &len, cur_pid);
+    limbus_raw_buf_append_str(line, sizeof(line), &len, " ppid=");
+    limbus_raw_buf_append_long(line, sizeof(line), &len, cur_ppid);
+    limbus_raw_buf_append_str(line, sizeof(line), &len, " origin_thread=");
+    limbus_raw_buf_append_str(line, sizeof(line), &len, origin_thread);
+    limbus_raw_buf_append_str(line, sizeof(line), &len, " rewritten_args=");
+    limbus_raw_buf_append_long(line, sizeof(line), &len, rewritten_args);
+    limbus_raw_buf_append_str(line, sizeof(line), &len, " path=");
+    limbus_raw_buf_append_str(line, sizeof(line), &len, pathname);
+    limbus_raw_buf_append_str(line, sizeof(line), &len, " argv=[");
+    if (argv != nullptr) {
+        for (int i = 0; i < 10 && argv[i] != nullptr; ++i) {
+            if (i > 0) {
+                limbus_raw_buf_append_str(line, sizeof(line), &len, ", ");
+            }
+            limbus_raw_buf_append_str(line, sizeof(line), &len, argv[i]);
+        }
+    }
+    limbus_raw_buf_append_str(line, sizeof(line), &len, "]");
+    if (len + 1 >= sizeof(line)) {
+        len = sizeof(line) - 2;
+    }
+    line[len++] = '\n';
+    static const char kExecTracePath[] =
+            "/data/user/0/io.limbuspe.box/no_backup/diagnostics/runtime-exec_trace.log";
+    long fd = limbus_signal_raw_syscall6(
+            __NR_openat,
+            AT_FDCWD,
+            reinterpret_cast<long>(kExecTracePath),
+            O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
+            0600,
+            0,
+            0);
+    if (fd >= 0) {
+        limbus_signal_raw_syscall6(__NR_write, fd, reinterpret_cast<long>(line), static_cast<long>(len), 0, 0, 0);
+        limbus_signal_raw_syscall6(__NR_close, fd, 0, 0, 0, 0, 0);
+    }
+}
+#else
+static inline long limbus_raw_syscall_errno6(long number,
+                                             long a0 = 0,
+                                             long a1 = 0,
+                                             long a2 = 0,
+                                             long a3 = 0,
+                                             long a4 = 0,
+                                             long a5 = 0) {
+    return syscall(number, a0, a1, a2, a3, a4, a5);
+}
+static inline void limbus_record_child_execve_trace(const char *, char *const[], int) {}
 #endif
 
 static inline long limbus_raw_getpid() {
@@ -1226,7 +1361,69 @@ void init_limbus_container_process_flag() {
     free(process_name);
 }
 
-static int redirect_proc_file_guarded(const char *pathname, int flags, int mode) {
+// build 292：vivo 定制 liblog 的「单进程日志限流」在每次写日志时读取 /proc/self/cmdline
+// （V2408A 约 2 分钟 10 万次），每次都被伪装并新建临时文件；且该路径正是 build 290 修复的
+// Android 16 日志锁自死锁现场。liblog 发起的打开直接走真实文件（游戏进程真实 cmdline 已是游戏名）。
+static uintptr_t g_limbus_liblog_start = 0;
+static uintptr_t g_limbus_liblog_end = 0;
+static volatile int g_limbus_liblog_proc_bypass = 0;
+
+static int collect_limbus_liblog_range(struct dl_phdr_info *info, size_t, void *) {
+    if (info == nullptr || info->dlpi_name == nullptr || info->dlpi_phdr == nullptr) {
+        return 0;
+    }
+    const char *name = info->dlpi_name;
+    size_t len = strlen(name);
+    if (len < 9 || strcmp(name + len - 9, "liblog.so") != 0
+            || (len > 9 && name[len - 10] != '/')) {
+        return 0;
+    }
+    uintptr_t start = UINTPTR_MAX;
+    uintptr_t end = 0;
+    for (int i = 0; i < info->dlpi_phnum; ++i) {
+        const ElfW(Phdr) &ph = info->dlpi_phdr[i];
+        if (ph.p_type != PT_LOAD) {
+            continue;
+        }
+        uintptr_t seg_start = static_cast<uintptr_t>(info->dlpi_addr + ph.p_vaddr);
+        uintptr_t seg_end = seg_start + static_cast<uintptr_t>(ph.p_memsz);
+        if (seg_start < start) start = seg_start;
+        if (seg_end > end) end = seg_end;
+    }
+    if (end > start && start != UINTPTR_MAX) {
+        g_limbus_liblog_start = start;
+        g_limbus_liblog_end = end;
+        return 1;
+    }
+    return 0;
+}
+
+static void init_limbus_liblog_range() {
+    dl_iterate_phdr(collect_limbus_liblog_range, nullptr);
+    ALOGI("Limbus liblog range >>> start=%p end=%p",
+          reinterpret_cast<void *>(g_limbus_liblog_start),
+          reinterpret_cast<void *>(g_limbus_liblog_end));
+}
+
+static inline bool limbus_is_liblog_caller(void *caller) {
+    uintptr_t address = reinterpret_cast<uintptr_t>(caller);
+    return address != 0 && g_limbus_liblog_end > g_limbus_liblog_start
+            && address >= g_limbus_liblog_start && address < g_limbus_liblog_end;
+}
+
+int limbus_liblog_proc_bypass_count() {
+    return g_limbus_liblog_proc_bypass;
+}
+
+static int redirect_proc_file_guarded(const char *pathname, int flags, int mode, void *caller) {
+    // build 292：/proc 伪装只服务游戏容器进程内的 AppSealing；microG 等其他容器进程保持真实信息。
+    if (!is_limbus_container_process()) {
+        return 0;
+    }
+    if (limbus_is_liblog_caller(caller)) {
+        __sync_fetch_and_add(&g_limbus_liblog_proc_bypass, 1);
+        return 0;
+    }
     if (g_proc_redirect_active) {
         return 0;
     }
@@ -1306,11 +1503,280 @@ void IOUniformer::init_env_before_all() {
     }
 }
 
+// build 293：libc 内联钩子完整性监测。小米平板 6 Pro 上 AppSealing 线程在 libc.so+0x6453c 反复触发
+// ILL_ILLOPC，疑为反挂钩检测只还原了我们 16 字节跳板的一部分。挂钩成功后记录入口 16 字节，维护线程
+// 每轮比对，发生变化即把函数名、libc 偏移、前后字节持久化（每个符号最多报告 4 次不同变化）。
+struct LimbusHookIntegrityEntry {
+    const char *symbol;
+    uintptr_t address;
+    uintptr_t module_base;
+    uint32_t words[4];
+    int reports;
+};
+static LimbusHookIntegrityEntry g_limbus_hook_integrity[128];
+static volatile int g_limbus_hook_integrity_count = 0;
+static volatile int g_limbus_hook_integrity_table_written = 0;
+
+static void limbus_register_hook_integrity(const char *symbol, void *address) {
+    int index = g_limbus_hook_integrity_count;
+    if (address == nullptr || index >= static_cast<int>(sizeof(g_limbus_hook_integrity) / sizeof(g_limbus_hook_integrity[0]))) {
+        return;
+    }
+    LimbusHookIntegrityEntry &entry = g_limbus_hook_integrity[index];
+    entry.symbol = symbol;
+    entry.address = reinterpret_cast<uintptr_t>(address);
+    Dl_info info = {};
+    entry.module_base = dladdr(address, &info) != 0 ? reinterpret_cast<uintptr_t>(info.dli_fbase) : 0;
+    memcpy(entry.words, address, sizeof(entry.words));
+    entry.reports = 0;
+    __sync_synchronize();
+    g_limbus_hook_integrity_count = index + 1;
+}
+
+// build 294：内联钩子越界保护。And64InlineHook 跳板为 `ldr x17,#8; br x17; .quad 地址`，当 addr+8
+// 未 8 字节对齐时前置 nop，共 20 字节，否则 16 字节。小米平板 6 Pro（Android 15）的 libc 中 execve 只有
+// 8 字节（`bti c; b __execve`）、_exit 只有 16 字节、connect 为 16 字节间接跳转桩，跳板写出函数边界后
+// 覆盖了相邻的 execvp / exit / sendmmsg，导致 Runtime.exec 子进程在 execvp 原地死循环（Warning 后黑屏）
+// 与 exit 首字变成 UDF（SIGILL 风暴）。挂钩前按模块 ELF 符号表计算「到下一个函数起点」的可用空间：
+// 放得下直接挂；放不下时若目标是直接跳转桩（b imm26）或间接跳转桩（adrp; ldr x16/x17; br），改挂真实目标；
+// 仍放不下则跳过该钩子。每个钩子的决策都写入诊断日志。
+static void limbus_persist_signal_text(const char *message, size_t length);
+
+struct LimbusSymbolStartTable {
+    uintptr_t base;
+    uintptr_t *starts;
+    size_t count;
+    bool loaded;
+};
+static LimbusSymbolStartTable g_limbus_symbol_tables[4] = {};
+
+static int limbus_compare_uintptr(const void *a, const void *b) {
+    uintptr_t x = *static_cast<const uintptr_t *>(a);
+    uintptr_t y = *static_cast<const uintptr_t *>(b);
+    return x < y ? -1 : (x > y ? 1 : 0);
+}
+
+static bool limbus_load_symbol_starts(const char *path, LimbusSymbolStartTable *table) {
+    long fd = limbus_raw_syscall_errno6(__NR_openat, AT_FDCWD, reinterpret_cast<long>(path),
+                                        O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) {
+        return false;
+    }
+    struct stat st = {};
+    if (limbus_raw_syscall_errno6(__NR_fstat, fd, reinterpret_cast<long>(&st)) != 0
+            || st.st_size <= static_cast<off_t>(sizeof(ElfW(Ehdr)))) {
+        limbus_raw_syscall_errno6(__NR_close, fd);
+        return false;
+    }
+    size_t size = static_cast<size_t>(st.st_size);
+    long mapped = limbus_raw_syscall_errno6(__NR_mmap, 0, static_cast<long>(size), PROT_READ, MAP_PRIVATE, fd, 0);
+    limbus_raw_syscall_errno6(__NR_close, fd);
+    if (mapped == -1 || mapped == 0) {
+        return false;
+    }
+    const uint8_t *data = reinterpret_cast<const uint8_t *>(mapped);
+    bool ok = false;
+    const auto *ehdr = reinterpret_cast<const ElfW(Ehdr) *>(data);
+    if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) == 0 && ehdr->e_ident[EI_CLASS] == ELFCLASS64
+            && ehdr->e_shoff != 0 && ehdr->e_shentsize == sizeof(ElfW(Shdr))
+            && ehdr->e_shoff + static_cast<size_t>(ehdr->e_shnum) * sizeof(ElfW(Shdr)) <= size) {
+        const auto *shdrs = reinterpret_cast<const ElfW(Shdr) *>(data + ehdr->e_shoff);
+        size_t capacity = 0;
+        for (int i = 0; i < ehdr->e_shnum; ++i) {
+            if (shdrs[i].sh_type == SHT_DYNSYM || shdrs[i].sh_type == SHT_SYMTAB) {
+                capacity += shdrs[i].sh_size / sizeof(ElfW(Sym));
+            }
+        }
+        uintptr_t *starts = capacity > 0 ? static_cast<uintptr_t *>(malloc(capacity * sizeof(uintptr_t))) : nullptr;
+        size_t count = 0;
+        for (int i = 0; starts != nullptr && i < ehdr->e_shnum; ++i) {
+            const ElfW(Shdr) &sh = shdrs[i];
+            if ((sh.sh_type != SHT_DYNSYM && sh.sh_type != SHT_SYMTAB)
+                    || sh.sh_offset + sh.sh_size > size) {
+                continue;
+            }
+            const auto *syms = reinterpret_cast<const ElfW(Sym) *>(data + sh.sh_offset);
+            size_t n = sh.sh_size / sizeof(ElfW(Sym));
+            for (size_t k = 0; k < n; ++k) {
+                unsigned type = ELF64_ST_TYPE(syms[k].st_info);
+                if ((type == STT_FUNC || type == STT_GNU_IFUNC) && syms[k].st_value != 0
+                        && syms[k].st_shndx != SHN_UNDEF) {
+                    starts[count++] = static_cast<uintptr_t>(syms[k].st_value);
+                }
+            }
+        }
+        if (count > 0) {
+            qsort(starts, count, sizeof(uintptr_t), limbus_compare_uintptr);
+            size_t unique = 1;
+            for (size_t k = 1; k < count; ++k) {
+                if (starts[k] != starts[unique - 1]) starts[unique++] = starts[k];
+            }
+            table->starts = starts;
+            table->count = unique;
+            ok = true;
+        } else {
+            free(starts);
+        }
+    }
+    limbus_raw_syscall_errno6(__NR_munmap, mapped, static_cast<long>(size));
+    return ok;
+}
+
+static LimbusSymbolStartTable *limbus_symbol_table_for(uintptr_t address) {
+    Dl_info info = {};
+    if (dladdr(reinterpret_cast<void *>(address), &info) == 0 || info.dli_fbase == nullptr
+            || info.dli_fname == nullptr) {
+        return nullptr;
+    }
+    uintptr_t base = reinterpret_cast<uintptr_t>(info.dli_fbase);
+    LimbusSymbolStartTable *free_slot = nullptr;
+    for (auto &table : g_limbus_symbol_tables) {
+        if (table.base == base) {
+            return table.loaded ? &table : nullptr;
+        }
+        if (table.base == 0 && free_slot == nullptr) {
+            free_slot = &table;
+        }
+    }
+    if (free_slot == nullptr) {
+        return nullptr;
+    }
+    free_slot->base = base;
+    free_slot->loaded = limbus_load_symbol_starts(info.dli_fname, free_slot);
+    ALOGI("IO hook >>> symbol table %s base=%p loaded=%d functions=%zu",
+          info.dli_fname, info.dli_fbase, free_slot->loaded ? 1 : 0, free_slot->count);
+    return free_slot->loaded ? free_slot : nullptr;
+}
+
+// 返回 address 到同模块下一个函数起点的字节数；-1 表示无法确定（未找到符号表或地址不是已知函数起点）。
+static long limbus_hook_room(uintptr_t address, uintptr_t *module_base) {
+    LimbusSymbolStartTable *table = limbus_symbol_table_for(address);
+    if (table == nullptr) {
+        return -1;
+    }
+    if (module_base != nullptr) *module_base = table->base;
+    uintptr_t offset = address - table->base;
+    size_t lo = 0, hi = table->count;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (table->starts[mid] <= offset) lo = mid + 1; else hi = mid;
+    }
+    if (lo == 0 || table->starts[lo - 1] != offset) {
+        return -1;
+    }
+    if (lo >= table->count) {
+        return 4096;
+    }
+    return static_cast<long>(table->starts[lo] - offset);
+}
+
+static inline long limbus_hook_patch_length(uintptr_t address) {
+    return ((address + 8) & 7u) != 0 ? 20 : 16;
+}
+
+static inline bool limbus_is_bti_or_nop(uint32_t word) {
+    return word == 0xd503201fu || word == 0xd503241fu || word == 0xd503245fu
+            || word == 0xd503249fu || word == 0xd50324dfu;
+}
+
+// 识别纯跳转桩并返回真实目标：`[bti] b imm26` 或 `[bti] adrp xN; ldr x16/x17,[xN,#imm]; br x16/x17`。
+static uintptr_t limbus_follow_jump_stub(uintptr_t address) {
+    const auto *code = reinterpret_cast<const volatile uint32_t *>(address);
+    size_t index = 0;
+    while (index < 2 && limbus_is_bti_or_nop(code[index])) {
+        ++index;
+    }
+    uintptr_t pc = address + index * 4;
+    uint32_t w0 = code[index];
+    if ((w0 >> 26) == 0x05u) {
+        int64_t imm = static_cast<int64_t>(w0 & 0x3ffffffu);
+        if (imm & (1 << 25)) imm -= (1 << 26);
+        return static_cast<uintptr_t>(static_cast<int64_t>(pc) + imm * 4);
+    }
+    uint32_t w1 = code[index + 1];
+    uint32_t w2 = code[index + 2];
+    if ((w0 & 0x9f000000u) == 0x90000000u
+            && (w1 & 0xffc00000u) == 0xf9400000u
+            && (w2 & 0xfffffc1fu) == 0xd61f0000u) {
+        uint32_t adrp_rd = w0 & 31u;
+        uint32_t ldr_rn = (w1 >> 5) & 31u;
+        uint32_t ldr_rt = w1 & 31u;
+        uint32_t br_rn = (w2 >> 5) & 31u;
+        if (adrp_rd != ldr_rn || ldr_rt != br_rn || (ldr_rt != 16u && ldr_rt != 17u)) {
+            return 0;
+        }
+        int64_t immlo = (w0 >> 29) & 3;
+        int64_t immhi = (w0 >> 5) & 0x7ffff;
+        int64_t imm = (immhi << 2) | immlo;
+        if (imm & (1 << 20)) imm -= (1 << 21);
+        uintptr_t page = (pc & ~static_cast<uintptr_t>(0xfff)) + static_cast<uintptr_t>(imm << 12);
+        uintptr_t slot = page + ((w1 >> 10) & 0xfffu) * 8u;
+        return *reinterpret_cast<const volatile uintptr_t *>(slot);
+    }
+    return 0;
+}
+
+static void limbus_log_hook_plan(const char *symbol, uintptr_t original, uintptr_t chosen,
+                                 uintptr_t base, long room, long patch, const char *action) {
+    char line[256];
+    int n = snprintf(line, sizeof(line),
+                     "Limbus hook plan: symbol=%s offset=0x%lx room=%ld patch=%ld action=%s target_offset=0x%lx\n",
+                     symbol,
+                     static_cast<unsigned long>(base != 0 ? original - base : original),
+                     room, patch, action,
+                     static_cast<unsigned long>(chosen != 0 && base != 0 ? chosen - base : chosen));
+    if (n > 0) {
+        size_t len = static_cast<size_t>(n) < sizeof(line) ? static_cast<size_t>(n) : sizeof(line) - 1;
+        ALOGE("%.*s", static_cast<int>(len - 1), line);
+        limbus_persist_signal_text(line, len);
+    }
+}
+
+// 返回可安全写入跳板的地址；nullptr 表示必须跳过该钩子。
+static void *limbus_resolve_safe_hook_target(const char *symbol, void *address) {
+    uintptr_t original = reinterpret_cast<uintptr_t>(address);
+    uintptr_t current = original;
+    uintptr_t base = 0;
+    bool followed = false;
+    for (int depth = 0; depth < 3; ++depth) {
+        uintptr_t current_base = 0;
+        long room = limbus_hook_room(current, &current_base);
+        if (base == 0) base = current_base;
+        long patch = limbus_hook_patch_length(current);
+        if (room < 0) {
+            if (!followed) {
+                // 无法确定边界（符号表缺失等）时保持旧行为，但留痕。
+                limbus_log_hook_plan(symbol, original, current, base, room, patch, "unknown-room");
+                return reinterpret_cast<void *>(current);
+            }
+            limbus_log_hook_plan(symbol, original, current, base, room, patch, "skip-unknown-target");
+            return nullptr;
+        }
+        if (patch <= room) {
+            limbus_log_hook_plan(symbol, original, current, base, room, patch, followed ? "follow" : "direct");
+            return reinterpret_cast<void *>(current);
+        }
+        uintptr_t next = limbus_follow_jump_stub(current);
+        if (next == 0 || next == current) {
+            limbus_log_hook_plan(symbol, original, current, base, room, patch, "skip-too-small");
+            return nullptr;
+        }
+        current = next;
+        followed = true;
+    }
+    limbus_log_hook_plan(symbol, original, current, base, -1, 0, "skip-depth");
+    return nullptr;
+}
+
 static inline void
 hook_function(void *handle, const char *symbol, void *new_func, void **old_func) {
     void *addr = dlsym(handle, symbol);
     if (addr == NULL) {
         ALOGE("Not found symbol : %s", symbol);
+        return;
+    }
+    addr = limbus_resolve_safe_hook_target(symbol, addr);
+    if (addr == NULL) {
         return;
     }
     // bionic 的 open/open64 等可能导出同一个地址，不能把第一次跳转内嵌的指针再当指令搬运。
@@ -1349,6 +1815,7 @@ hook_function(void *handle, const char *symbol, void *new_func, void **old_func)
             MSHookFunction, addr, new_func, old_func);
     if (original != nullptr) {
         installed[installed_count++] = {addr, new_func, original, symbol};
+        limbus_register_hook_integrity(symbol, addr);
     } else {
         ALOGE("IO hook >>> installation failed symbol=%s address=%p", symbol, addr);
     }
@@ -1386,6 +1853,10 @@ __BEGIN_DECLS
 
 // int faccessat(int dirfd, const char *pathname, int mode, int flags);
 HOOK_DEF(int, faccessat, int dirfd, const char *pathname, int mode, int flags) {
+    if (is_limbus_forked_child_process()) {
+        return static_cast<int>(limbus_raw_syscall_errno6(
+                __NR_faccessat, dirfd, reinterpret_cast<long>(pathname), mode, flags));
+    }
     char temp[PATH_MAX];
     const char *relocated_path = relocate_metadata_path_with_dirfd(dirfd, pathname, temp, sizeof(temp));
     limbus_log_io_path("faccessat", pathname, relocated_path);
@@ -1403,6 +1874,10 @@ HOOK_DEF(int, faccessat, int dirfd, const char *pathname, int mode, int flags) {
 
 // int fchmodat(int dirfd, const char *pathname, mode_t mode, int flags);
 HOOK_DEF(int, fchmodat, int dirfd, const char *pathname, mode_t mode, int flags) {
+    if (is_limbus_forked_child_process()) {
+        return static_cast<int>(limbus_raw_syscall_errno6(
+                __NR_fchmodat, dirfd, reinterpret_cast<long>(pathname), mode, flags));
+    }
     char temp[PATH_MAX];
     const char *relocated_path = relocate_path(pathname, temp, sizeof(temp));
     if (__predict_true(relocated_path)) {
@@ -1414,6 +1889,10 @@ HOOK_DEF(int, fchmodat, int dirfd, const char *pathname, mode_t mode, int flags)
 
 // int fstatat64(int dirfd, const char *pathname, struct stat *buf, int flags);
 HOOK_DEF(int, fstatat64, int dirfd, const char *pathname, struct stat *buf, int flags) {
+    if (is_limbus_forked_child_process()) {
+        return static_cast<int>(limbus_raw_syscall_errno6(
+                __NR_newfstatat, dirfd, reinterpret_cast<long>(pathname), reinterpret_cast<long>(buf), flags));
+    }
     char temp[PATH_MAX];
     const char *relocated_path = relocate_metadata_path_with_dirfd(dirfd, pathname, temp, sizeof(temp));
     if (__predict_true(relocated_path)) {
@@ -1490,8 +1969,9 @@ HOOK_DEF(unsigned int, alarm, unsigned int seconds) {
         ALOGE("alarm >>> blocked Limbus container alarm seconds : %u tid : %d pid : %d",
               seconds, tid, pid);
         if (seconds == 1 && tid != pid) {
-            ALOGE("alarm >>> terminating AppSealing delayed killer thread tid=%d pid=%d", tid, pid);
-            pthread_exit(nullptr);
+            // 与 setitimer(1s) 保持一致：在 Native 安全点永久挂起后台检测线程，
+            // 避免在附着 ART 的 Java 线程中直接 pthread_exit 引发未 detach 异常或持锁泄漏。
+            park_limbus_appsealing_killer_thread("alarm", tid, pid);
         }
         return 0;
     }
@@ -1641,6 +2121,29 @@ static void limbus_sigsegv_guard(int sig, siginfo_t *info, void *context);
 static void limbus_sigill_guard(int sig, siginfo_t *info, void *context);
 static void maintain_limbus_sigsegv_guard();
 static void maintain_limbus_sigill_guard();
+static bool limbus_is_fatal_recorded_signal(int sig);
+static int limbus_fatal_recorder_sigaction(int signum, const struct sigaction *act, struct sigaction *oldact);
+static void maintain_limbus_fatal_signal_recorders();
+static void limbus_prepare_child_path_relocation();
+static void limbus_persist_signal_text(const char *message, size_t length);
+static void maintain_limbus_hook_integrity();
+static void limbus_record_fatal_signal(const char *label, int sig, siginfo_t *info, void *context);
+// build 293：fork/vfork 子进程原先收到致命信号即静默退出，现在退出前先落盘（每个子进程最多 4 条）。
+static volatile long g_limbus_child_signal_pid = 0;
+static volatile int g_limbus_child_signal_records = 0;
+static void limbus_record_child_fatal_signal(int sig, siginfo_t *info, void *context) {
+    long cur_pid = limbus_raw_getpid();
+    if (g_limbus_child_signal_pid != cur_pid) {
+        g_limbus_child_signal_pid = cur_pid;
+        g_limbus_child_signal_records = 0;
+    }
+    if (g_limbus_child_signal_records >= 4) {
+        return;
+    }
+    g_limbus_child_signal_records = g_limbus_child_signal_records + 1;
+    limbus_record_fatal_signal("Limbus child fatal signal:", sig, info, context);
+}
+static volatile sig_atomic_t g_limbus_sigill_record_count = 0;
 
 static int collect_limbus_signal_module(struct dl_phdr_info *info, size_t, void *data) {
     if (info == nullptr || data == nullptr || info->dlpi_phdr == nullptr) {
@@ -2076,11 +2579,15 @@ HOOK_DEF(int, sigaction, int signum, const struct sigaction *act, struct sigacti
               act->sa_flags);
         return orig_sigaction(signum, &guarded, nullptr);
     }
+    if (limbus_is_fatal_recorded_signal(signum) && is_limbus_container_process()) {
+        return limbus_fatal_recorder_sigaction(signum, act, oldact);
+    }
     return orig_sigaction(signum, act, oldact);
 }
 
 static void limbus_sigsegv_guard(int sig, siginfo_t *info, void *context) {
     if (is_limbus_forked_child_process()) {
+        limbus_record_child_fatal_signal(sig, info, context);
         struct sigaction default_action;
         memset(&default_action, 0, sizeof(default_action));
         default_action.sa_handler = SIG_DFL;
@@ -2144,6 +2651,7 @@ static void limbus_sigsegv_guard(int sig, siginfo_t *info, void *context) {
             static const char message[] =
                     "Limbus SIGSEGV guard: recovered AppSealing invalid unwind candidate\n";
             syscall(__NR_write, STDERR_FILENO, message, sizeof(message) - 1);
+            limbus_persist_signal_text(message, sizeof(message) - 1);
             __android_log_write(ANDROID_LOG_WARN, "LimbusSIG", message);
             return;
         }
@@ -2230,6 +2738,11 @@ static void limbus_sigsegv_guard(int sig, siginfo_t *info, void *context) {
     if (info != nullptr && info->si_code <= 0) {
         static const char message[] = "Limbus SIGSEGV guard: ignored user-delivered signal\n";
         syscall(__NR_write, STDERR_FILENO, message, sizeof(message) - 1);
+        static volatile sig_atomic_t ignored_records = 0;
+        if (ignored_records < 32) {
+            ignored_records = ignored_records + 1;
+            limbus_persist_signal_text(message, sizeof(message) - 1);
+        }
         return;
     }
 
@@ -2270,6 +2783,7 @@ static void limbus_sigsegv_guard(int sig, siginfo_t *info, void *context) {
                             reinterpret_cast<long>(isolated_message),
                             sizeof(isolated_message) - 1,
                             0);
+                    limbus_persist_signal_text(isolated_message, sizeof(isolated_message) - 1);
                     for (;;) {
                         limbus_signal_raw_syscall4(__NR_exit, 0, 0, 0, 0);
                     }
@@ -2281,6 +2795,7 @@ static void limbus_sigsegv_guard(int sig, siginfo_t *info, void *context) {
         static const char unchanged_message[] =
                 "Limbus SIGSEGV guard: downstream handler left full fault context unchanged\n";
         syscall(__NR_write, STDERR_FILENO, unchanged_message, sizeof(unchanged_message) - 1);
+        limbus_persist_signal_text(unchanged_message, sizeof(unchanged_message) - 1);
     }
 
     // 没有可调用的下游处理器时才保留真实 SIGSEGV 的默认终止语义。
@@ -2314,6 +2829,7 @@ static void install_limbus_sigsegv_guard() {
         return;
     }
     ALOGE("sigaction >>> installed Limbus SIGSEGV guard flags=0x%x", current.sa_flags);
+    maintain_limbus_fatal_signal_recorders();
 }
 
 static void maintain_limbus_sigsegv_guard() {
@@ -2346,6 +2862,7 @@ static void maintain_limbus_sigsegv_guard() {
 
 static void limbus_sigill_guard(int sig, siginfo_t *info, void *context) {
     if (is_limbus_forked_child_process()) {
+        limbus_record_child_fatal_signal(sig, info, context);
         struct sigaction default_action;
         memset(&default_action, 0, sizeof(default_action));
         default_action.sa_handler = SIG_DFL;
@@ -2364,10 +2881,20 @@ static void limbus_sigill_guard(int sig, siginfo_t *info, void *context) {
             static const char message[] =
                     "Limbus SIGILL guard: redirected confirmed AppSealing 50048 site\n";
             syscall(__NR_write, STDERR_FILENO, message, sizeof(message) - 1);
+            static volatile sig_atomic_t redirect_records = 0;
+            if (redirect_records < 32) {
+                redirect_records = redirect_records + 1;
+                limbus_persist_signal_text(message, sizeof(message) - 1);
+            }
             return;
         }
     }
 #endif
+
+    if (g_limbus_sigill_record_count < 64) {
+        g_limbus_sigill_record_count = g_limbus_sigill_record_count + 1;
+        limbus_record_fatal_signal("Limbus fatal signal:", sig, info, context);
+    }
 
     if (g_limbus_sigill_action_set != 0) {
         sig_atomic_t index = g_limbus_sigill_action_index;
@@ -2420,6 +2947,335 @@ static void maintain_limbus_sigill_guard() {
     if (orig_sigaction(SIGILL, &guarded, nullptr) == 0) {
         ALOGE("sigaction >>> maintained confirmed Limbus AppSealing SIGILL guard flags=0x%x",
               current.sa_flags);
+    }
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// build 291：致命信号持久取证。小米平板 6 Pro 的 build 287 诊断包显示游戏在 Warning 后已进入
+// Crashpad 崩溃处理流程，但 SIGSEGV 守卫未记录任何致命故障，说明真正的信号是 SIGILL/SIGABRT/
+// SIGTRAP/SIGBUS/SIGFPE/SIGSYS 之一。这里只记录现场（纯 svc 落盘，不进 logcat、不分配内存、不加锁），
+// 随后原样交还给原处理器（debuggerd / Crashpad / AppSealing），不改变任何崩溃语义。
+static const int kLimbusFatalRecordedSignals[] = {SIGABRT, SIGBUS, SIGFPE, SIGTRAP, SIGSYS};
+static struct sigaction g_limbus_fatal_actions[NSIG][2];
+static volatile sig_atomic_t g_limbus_fatal_action_index[NSIG];
+static volatile sig_atomic_t g_limbus_fatal_action_set[NSIG];
+static volatile sig_atomic_t g_limbus_fatal_active_tid[NSIG];
+static volatile sig_atomic_t g_limbus_fatal_record_count = 0;
+
+static bool limbus_is_fatal_recorded_signal(int sig) {
+    for (int candidate : kLimbusFatalRecordedSignals) {
+        if (candidate == sig) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const char *limbus_fatal_signal_name(int sig) {
+    switch (sig) {
+        case SIGILL: return "SIGILL";
+        case SIGABRT: return "SIGABRT";
+        case SIGBUS: return "SIGBUS";
+        case SIGFPE: return "SIGFPE";
+        case SIGTRAP: return "SIGTRAP";
+        case SIGSYS: return "SIGSYS";
+        case SIGSEGV: return "SIGSEGV";
+        default: return "SIG?";
+    }
+}
+
+static void limbus_persist_signal_text(const char *message, size_t length) {
+#if defined(__aarch64__)
+    limbus_persist_signal_diagnostic(message, length);
+#else
+    (void) message;
+    (void) length;
+#endif
+}
+
+static void limbus_record_fatal_signal(const char *label, int sig, siginfo_t *info, void *context) {
+#if defined(__aarch64__)
+    char diagnostic[2048];
+    char *cursor = diagnostic;
+    char *end = diagnostic + sizeof(diagnostic) - 2;
+    uintptr_t pc = 0;
+    uintptr_t lr = 0;
+    uintptr_t sp = 0;
+    if (context != nullptr) {
+        auto *ucontext = reinterpret_cast<ucontext_t *>(context);
+        pc = static_cast<uintptr_t>(ucontext->uc_mcontext.pc);
+        lr = static_cast<uintptr_t>(ucontext->uc_mcontext.regs[30]);
+        sp = static_cast<uintptr_t>(ucontext->uc_mcontext.sp);
+    }
+    struct timespec now = {};
+    limbus_signal_raw_syscall4(__NR_clock_gettime, CLOCK_REALTIME, reinterpret_cast<long>(&now), 0, 0);
+    cursor = limbus_signal_append_text(cursor, end, label);
+    cursor = limbus_signal_append_text(cursor, end, " ts=");
+    cursor = limbus_signal_append_signed(cursor, end, static_cast<long>(now.tv_sec));
+    cursor = limbus_signal_append_text(cursor, end, ".");
+    long millis = static_cast<long>(now.tv_nsec / 1000000L);
+    if (millis < 100) cursor = limbus_signal_append_text(cursor, end, "0");
+    if (millis < 10) cursor = limbus_signal_append_text(cursor, end, "0");
+    cursor = limbus_signal_append_signed(cursor, end, millis);
+    cursor = limbus_signal_append_text(cursor, end, " sig=");
+    cursor = limbus_signal_append_text(cursor, end, limbus_fatal_signal_name(sig));
+    cursor = limbus_signal_append_text(cursor, end, " si_code=");
+    cursor = limbus_signal_append_signed(cursor, end, info != nullptr ? info->si_code : 0);
+    if (info != nullptr && info->si_code <= 0) {
+        cursor = limbus_signal_append_text(cursor, end, " sender_pid=");
+        cursor = limbus_signal_append_signed(cursor, end, static_cast<long>(info->si_pid));
+        cursor = limbus_signal_append_text(cursor, end, " sender_uid=");
+        cursor = limbus_signal_append_signed(cursor, end, static_cast<long>(info->si_uid));
+    }
+    cursor = limbus_signal_append_text(cursor, end, " pid=");
+    cursor = limbus_signal_append_signed(cursor, end, limbus_signal_raw_syscall4(__NR_getpid, 0, 0, 0, 0));
+    cursor = limbus_signal_append_text(cursor, end, " tid=");
+    cursor = limbus_signal_append_signed(cursor, end, limbus_signal_raw_syscall4(__NR_gettid, 0, 0, 0, 0));
+    char thread_name[17] = {};
+    if (limbus_signal_raw_syscall4(__NR_prctl, PR_GET_NAME, reinterpret_cast<long>(thread_name), 0, 0) == 0) {
+        thread_name[16] = '\0';
+        cursor = limbus_signal_append_text(cursor, end, " thread=");
+        cursor = limbus_signal_append_text(cursor, end, thread_name);
+    }
+    cursor = limbus_signal_append_text(cursor, end, " pc=");
+    cursor = limbus_signal_append_hex(cursor, end, pc);
+    cursor = limbus_signal_append_text(cursor, end, " lr=");
+    cursor = limbus_signal_append_hex(cursor, end, lr);
+    cursor = limbus_signal_append_text(cursor, end, " sp=");
+    cursor = limbus_signal_append_hex(cursor, end, sp);
+    cursor = limbus_signal_append_text(cursor, end, " addr=");
+    cursor = limbus_signal_append_hex(cursor, end,
+                                      info != nullptr ? reinterpret_cast<uintptr_t>(info->si_addr) : 0);
+    uintptr_t appsealing_base = g_limbus_appsealing_base;
+    if (appsealing_base != 0) {
+        cursor = limbus_signal_append_text(cursor, end, " appsealing_base=");
+        cursor = limbus_signal_append_hex(cursor, end, appsealing_base);
+    }
+    // build 293：记录故障 PC 前后最多 8 条指令（限定在 PC 所在页内，避免读越界触发嵌套故障）。
+    if (pc != 0 && (pc & 3U) == 0) {
+        uintptr_t page_start = pc & ~static_cast<uintptr_t>(0xfff);
+        uintptr_t page_end = page_start + 0x1000;
+        uintptr_t first = pc >= page_start + 16 ? pc - 16 : page_start;
+        uintptr_t last = pc + 16 <= page_end ? pc + 16 : page_end;
+        cursor = limbus_signal_append_text(cursor, end, " insn_from=pc");
+        cursor = limbus_signal_append_signed(cursor, end, static_cast<long>(first) - static_cast<long>(pc));
+        cursor = limbus_signal_append_text(cursor, end, " insn=[");
+        for (uintptr_t a = first; a < last; a += 4) {
+            uint32_t word = *reinterpret_cast<const volatile uint32_t *>(a);
+            if (a != first) cursor = limbus_signal_append_text(cursor, end, " ");
+            if (a == pc) cursor = limbus_signal_append_text(cursor, end, ">");
+            static const char hex[] = "0123456789abcdef";
+            for (int shift = 28; shift >= 0 && cursor < end; shift -= 4) {
+                *cursor++ = hex[(word >> shift) & 0xf];
+            }
+        }
+        cursor = limbus_signal_append_text(cursor, end, "]");
+    }
+    cursor = limbus_signal_append_text(cursor, end, " ");
+    cursor = limbus_signal_append_module(cursor, end, "pc_module=", pc);
+    cursor = limbus_signal_append_text(cursor, end, " ");
+    cursor = limbus_signal_append_module(cursor, end, "lr_module=", lr);
+    cursor = limbus_signal_append_text(cursor, end, " ");
+    cursor = limbus_signal_append_proc_map(cursor, end, "pc_map=", pc);
+    cursor = limbus_signal_append_text(cursor, end, " ");
+    cursor = limbus_signal_append_proc_map(cursor, end, "lr_map=", lr);
+    *cursor++ = '\n';
+    *cursor = '\0';
+    size_t length = static_cast<size_t>(cursor - diagnostic);
+    limbus_persist_signal_diagnostic(diagnostic, length);
+    limbus_signal_raw_syscall4(__NR_write, STDERR_FILENO, reinterpret_cast<long>(diagnostic),
+                               static_cast<long>(length), 0);
+#else
+    (void) label;
+    (void) sig;
+    (void) info;
+    (void) context;
+#endif
+}
+
+static void limbus_fatal_signal_recorder(int sig, siginfo_t *info, void *context) {
+    if (sig <= 0 || sig >= NSIG) {
+        return;
+    }
+    if (is_limbus_forked_child_process()) {
+        limbus_record_child_fatal_signal(sig, info, context);
+        struct sigaction default_action;
+        memset(&default_action, 0, sizeof(default_action));
+        default_action.sa_handler = SIG_DFL;
+        sigemptyset(&default_action.sa_mask);
+        orig_sigaction(sig, &default_action, nullptr);
+        limbus_raw_exit_group_now(128 + sig);
+    }
+    long tid = limbus_raw_getpid();
+#if defined(__aarch64__)
+    tid = limbus_signal_raw_syscall4(__NR_gettid, 0, 0, 0, 0);
+#endif
+    bool reentered = g_limbus_fatal_active_tid[sig] == static_cast<sig_atomic_t>(tid);
+    if (!reentered && g_limbus_fatal_record_count < 64) {
+        g_limbus_fatal_record_count = g_limbus_fatal_record_count + 1;
+        limbus_record_fatal_signal("Limbus fatal signal:", sig, info, context);
+    }
+
+    bool chained = false;
+    if (!reentered && g_limbus_fatal_action_set[sig] != 0) {
+        sig_atomic_t index = g_limbus_fatal_action_index[sig];
+        struct sigaction action = g_limbus_fatal_actions[sig][index == 0 ? 0 : 1];
+        g_limbus_fatal_active_tid[sig] = static_cast<sig_atomic_t>(tid);
+        if ((action.sa_flags & SA_SIGINFO) != 0 && action.sa_sigaction != nullptr
+                && action.sa_sigaction != limbus_fatal_signal_recorder) {
+            action.sa_sigaction(sig, info, context);
+            chained = true;
+        } else if (action.sa_handler == SIG_IGN) {
+            // 内核同步故障（si_code > 0）忽略后会原样重试同一条指令，只对用户投递信号保留忽略语义。
+            chained = info == nullptr || info->si_code <= 0;
+        } else if (action.sa_handler != SIG_DFL && action.sa_handler != nullptr
+                && (action.sa_flags & SA_SIGINFO) == 0) {
+            action.sa_handler(sig);
+            chained = true;
+        }
+        g_limbus_fatal_active_tid[sig] = 0;
+    }
+    if (chained) {
+        return;
+    }
+
+    struct sigaction default_action;
+    memset(&default_action, 0, sizeof(default_action));
+    default_action.sa_handler = SIG_DFL;
+    sigemptyset(&default_action.sa_mask);
+    orig_sigaction(sig, &default_action, nullptr);
+    syscall(__NR_tgkill, getpid(), syscall(__NR_gettid), sig);
+}
+
+static void limbus_store_fatal_previous_action(int sig, const struct sigaction &action) {
+    sig_atomic_t next_index = g_limbus_fatal_action_index[sig] == 0 ? 1 : 0;
+    g_limbus_fatal_actions[sig][next_index] = action;
+    __sync_synchronize();
+    g_limbus_fatal_action_index[sig] = next_index;
+    g_limbus_fatal_action_set[sig] = 1;
+}
+
+static int limbus_fatal_recorder_sigaction(int signum, const struct sigaction *act, struct sigaction *oldact) {
+    if (signum <= 0 || signum >= NSIG) {
+        return orig_sigaction(signum, act, oldact);
+    }
+    // 调用方永远看不到记录器本身，避免其「链回旧处理器」时形成递归。
+    if (oldact != nullptr) {
+        if (g_limbus_fatal_action_set[signum] != 0) {
+            sig_atomic_t index = g_limbus_fatal_action_index[signum];
+            *oldact = g_limbus_fatal_actions[signum][index == 0 ? 0 : 1];
+        } else if (orig_sigaction(signum, nullptr, oldact) != 0) {
+            return -1;
+        }
+    }
+    if (act == nullptr) {
+        return 0;
+    }
+    limbus_store_fatal_previous_action(signum, *act);
+    struct sigaction guarded = *act;
+    guarded.sa_sigaction = limbus_fatal_signal_recorder;
+    guarded.sa_flags |= SA_SIGINFO;
+    return orig_sigaction(signum, &guarded, nullptr);
+}
+
+static void maintain_limbus_fatal_signal_recorders() {
+    if (!is_limbus_container_process() || is_limbus_forked_child_process() || orig_sigaction == nullptr) {
+        return;
+    }
+    for (int sig : kLimbusFatalRecordedSignals) {
+        struct sigaction current;
+        memset(&current, 0, sizeof(current));
+        if (orig_sigaction(sig, nullptr, &current) != 0) {
+            continue;
+        }
+        if ((current.sa_flags & SA_SIGINFO) != 0
+                && current.sa_sigaction == limbus_fatal_signal_recorder) {
+            continue;
+        }
+        limbus_store_fatal_previous_action(sig, current);
+        struct sigaction guarded = current;
+        guarded.sa_sigaction = limbus_fatal_signal_recorder;
+        guarded.sa_flags |= SA_SIGINFO;
+        if (orig_sigaction(sig, &guarded, nullptr) == 0) {
+            ALOGE("sigaction >>> wrapped Limbus fatal signal recorder sig=%d flags=0x%x",
+                  sig, current.sa_flags);
+        }
+    }
+}
+
+static void limbus_append_hook_words(char *line, size_t cap, size_t *len, const uint32_t *words) {
+    static const char hex[] = "0123456789abcdef";
+    for (int i = 0; i < 4; ++i) {
+        if (i > 0 && *len + 1 < cap) line[(*len)++] = ' ';
+        for (int shift = 28; shift >= 0; shift -= 4) {
+            if (*len + 1 < cap) line[(*len)++] = hex[(words[i] >> shift) & 0xf];
+        }
+    }
+}
+
+static void maintain_limbus_hook_integrity() {
+    if (!is_limbus_container_process() || is_limbus_forked_child_process()) {
+        return;
+    }
+    int count = g_limbus_hook_integrity_count;
+    if (g_limbus_hook_integrity_table_written == 0 && count > 0) {
+        g_limbus_hook_integrity_table_written = 1;
+        for (int i = 0; i < count; ++i) {
+            const LimbusHookIntegrityEntry &entry = g_limbus_hook_integrity[i];
+            char line[256];
+            size_t len = 0;
+            limbus_raw_buf_append_str(line, sizeof(line), &len, "Limbus hook table: symbol=");
+            limbus_raw_buf_append_str(line, sizeof(line), &len, entry.symbol);
+            limbus_raw_buf_append_str(line, sizeof(line), &len, " module_offset=");
+            char off[32];
+            snprintf(off, sizeof(off), "0x%lx", static_cast<unsigned long>(entry.address - entry.module_base));
+            limbus_raw_buf_append_str(line, sizeof(line), &len, off);
+            limbus_raw_buf_append_str(line, sizeof(line), &len, " patched=[");
+            limbus_append_hook_words(line, sizeof(line), &len, entry.words);
+            limbus_raw_buf_append_str(line, sizeof(line), &len, "]");
+            if (len + 1 >= sizeof(line)) len = sizeof(line) - 2;
+            line[len++] = '\n';
+            limbus_persist_signal_text(line, len);
+        }
+    }
+    for (int i = 0; i < count; ++i) {
+        LimbusHookIntegrityEntry &entry = g_limbus_hook_integrity[i];
+        uint32_t current[4];
+        memcpy(current, reinterpret_cast<const void *>(entry.address), sizeof(current));
+        if (memcmp(current, entry.words, sizeof(current)) == 0) {
+            continue;
+        }
+        if (entry.reports < 4) {
+            entry.reports++;
+            struct timespec now = {};
+            clock_gettime(CLOCK_REALTIME, &now);
+            char line[384];
+            size_t len = 0;
+            limbus_raw_buf_append_str(line, sizeof(line), &len, "Limbus hook tamper: ts=");
+            limbus_raw_buf_append_long(line, sizeof(line), &len, static_cast<long>(now.tv_sec));
+            limbus_raw_buf_append_str(line, sizeof(line), &len, ".");
+            long millis = static_cast<long>(now.tv_nsec / 1000000L);
+            if (millis < 100) limbus_raw_buf_append_str(line, sizeof(line), &len, "0");
+            if (millis < 10) limbus_raw_buf_append_str(line, sizeof(line), &len, "0");
+            limbus_raw_buf_append_long(line, sizeof(line), &len, millis);
+            limbus_raw_buf_append_str(line, sizeof(line), &len, " symbol=");
+            limbus_raw_buf_append_str(line, sizeof(line), &len, entry.symbol);
+            char off[32];
+            snprintf(off, sizeof(off), "0x%lx", static_cast<unsigned long>(entry.address - entry.module_base));
+            limbus_raw_buf_append_str(line, sizeof(line), &len, " module_offset=");
+            limbus_raw_buf_append_str(line, sizeof(line), &len, off);
+            limbus_raw_buf_append_str(line, sizeof(line), &len, " before=[");
+            limbus_append_hook_words(line, sizeof(line), &len, entry.words);
+            limbus_raw_buf_append_str(line, sizeof(line), &len, "] after=[");
+            limbus_append_hook_words(line, sizeof(line), &len, current);
+            limbus_raw_buf_append_str(line, sizeof(line), &len, "]");
+            if (len + 1 >= sizeof(line)) len = sizeof(line) - 2;
+            line[len++] = '\n';
+            limbus_persist_signal_text(line, len);
+            ALOGE("%.*s", static_cast<int>(len - 1), line);
+        }
+        memcpy(entry.words, current, sizeof(current));
     }
 }
 
@@ -2485,7 +3341,8 @@ HOOK_DEF(long, syscall, long number, ...) {
             char temp[PATH_MAX];
             const char *relocated_path = relocate_path(reinterpret_cast<const char *>(a2), temp, sizeof(temp));
             if (relocated_path != NULL) {
-                int fake_fd = redirect_proc_file_guarded(relocated_path, static_cast<int>(a3), static_cast<int>(a4));
+                int fake_fd = redirect_proc_file_guarded(relocated_path, static_cast<int>(a3), static_cast<int>(a4),
+                                                         __builtin_return_address(0));
                 if (fake_fd != 0) {
                     return fake_fd;
                 }
@@ -2675,13 +3532,13 @@ HOOK_DEF(long, syscall, long number, ...) {
     return orig_syscall(number, a1, a2, a3, a4, a5, a6);
 }
 
-static int fake_limbus_proc_file(const char *pathname, int flags, int mode) {
+static int fake_limbus_proc_file(const char *pathname, int flags, int mode, void *caller) {
     char temp[PATH_MAX];
     const char *relocated_path = relocate_path(pathname, temp, sizeof(temp));
     if (relocated_path == NULL) {
         return 0;
     }
-    return redirect_proc_file_guarded(relocated_path, flags, mode);
+    return redirect_proc_file_guarded(relocated_path, flags, mode, caller);
 }
 
 static const char *limbus_module_directory(const char *pathname, char *buffer, size_t size) {
@@ -2706,6 +3563,9 @@ static const char *limbus_module_directory(const char *pathname, char *buffer, s
 }
 
 HOOK_DEF(DIR *, opendir, const char *pathname) {
+    if (is_limbus_forked_child_process()) {
+        return orig_opendir(pathname);
+    }
     char module_temp[PATH_MAX];
     const char *module_path = limbus_module_directory(pathname, module_temp, sizeof(module_temp));
     if (module_path != nullptr) {
@@ -2722,7 +3582,11 @@ HOOK_DEF(DIR *, opendir, const char *pathname) {
 }
 
 HOOK_DEF(int, open, const char *pathname, int flags, int mode) {
-    int fake_fd = fake_limbus_proc_file(pathname, flags, mode);
+    if (is_limbus_forked_child_process()) {
+        return static_cast<int>(limbus_raw_syscall_errno6(
+                __NR_openat, AT_FDCWD, reinterpret_cast<long>(pathname), flags, mode));
+    }
+    int fake_fd = fake_limbus_proc_file(pathname, flags, mode, __builtin_return_address(0));
     if (fake_fd != 0) {
         return fake_fd;
     }
@@ -2742,7 +3606,11 @@ HOOK_DEF(int, open, const char *pathname, int flags, int mode) {
 }
 
 HOOK_DEF(int, open64, const char *pathname, int flags, int mode) {
-    int fake_fd = fake_limbus_proc_file(pathname, flags, mode);
+    if (is_limbus_forked_child_process()) {
+        return static_cast<int>(limbus_raw_syscall_errno6(
+                __NR_openat, AT_FDCWD, reinterpret_cast<long>(pathname), flags, mode));
+    }
+    int fake_fd = fake_limbus_proc_file(pathname, flags, mode, __builtin_return_address(0));
     if (fake_fd != 0) {
         return fake_fd;
     }
@@ -2762,7 +3630,11 @@ HOOK_DEF(int, open64, const char *pathname, int flags, int mode) {
 }
 
 HOOK_DEF(int, __open_2, const char *pathname, int flags) {
-    int fake_fd = fake_limbus_proc_file(pathname, flags, 0);
+    if (is_limbus_forked_child_process()) {
+        return static_cast<int>(limbus_raw_syscall_errno6(
+                __NR_openat, AT_FDCWD, reinterpret_cast<long>(pathname), flags, 0));
+    }
+    int fake_fd = fake_limbus_proc_file(pathname, flags, 0, __builtin_return_address(0));
     if (fake_fd != 0) {
         return fake_fd;
     }
@@ -2778,6 +3650,10 @@ HOOK_DEF(int, __open_2, const char *pathname, int flags) {
 }
 
 HOOK_DEF(int, openat64, int fd, const char *pathname, int flags, int mode) {
+    if (is_limbus_forked_child_process()) {
+        return static_cast<int>(limbus_raw_syscall_errno6(
+                __NR_openat, fd, reinterpret_cast<long>(pathname), flags, mode));
+    }
     char temp[PATH_MAX];
     const char *relocated_path = relocate_path_with_dirfd(fd, pathname, temp, sizeof(temp));
     limbus_log_io_path("openat64", pathname, relocated_path);
@@ -2786,7 +3662,7 @@ HOOK_DEF(int, openat64, int fd, const char *pathname, int flags, int mode) {
         limbus_log_io_failure("openat64", pathname, relocated_path, -1, errno);
         return -1;
     }
-    int fake_fd = redirect_proc_file_guarded(relocated_path, flags, mode);
+    int fake_fd = redirect_proc_file_guarded(relocated_path, flags, mode, __builtin_return_address(0));
     if (fake_fd != 0) {
         return fake_fd;
     }
@@ -2799,7 +3675,10 @@ HOOK_DEF(int, openat64, int fd, const char *pathname, int flags, int mode) {
 }
 
 HOOK_DEF(FILE *, fopen, const char *pathname, const char *mode) {
-    int fake_fd = fake_limbus_proc_file(pathname, O_RDONLY | O_CLOEXEC, 0);
+    if (is_limbus_forked_child_process()) {
+        return orig_fopen(pathname, mode);
+    }
+    int fake_fd = fake_limbus_proc_file(pathname, O_RDONLY | O_CLOEXEC, 0, __builtin_return_address(0));
     if (fake_fd > 0) {
         return fdopen(fake_fd, mode);
     }
@@ -2822,7 +3701,10 @@ HOOK_DEF(FILE *, fopen, const char *pathname, const char *mode) {
 }
 
 HOOK_DEF(FILE *, fopen64, const char *pathname, const char *mode) {
-    int fake_fd = fake_limbus_proc_file(pathname, O_RDONLY | O_CLOEXEC, 0);
+    if (is_limbus_forked_child_process()) {
+        return orig_fopen64(pathname, mode);
+    }
+    int fake_fd = fake_limbus_proc_file(pathname, O_RDONLY | O_CLOEXEC, 0, __builtin_return_address(0));
     if (fake_fd > 0) {
         return fdopen(fake_fd, mode);
     }
@@ -2858,6 +3740,11 @@ HOOK_DEF(int, __statfs64, const char *pathname, size_t size, struct statfs *stat
 
 // int lstat(const char *path, struct stat *buf);
 HOOK_DEF(int, lstat, const char *pathname, struct stat *buf) {
+    if (is_limbus_forked_child_process()) {
+        return static_cast<int>(limbus_raw_syscall_errno6(
+                __NR_newfstatat, AT_FDCWD, reinterpret_cast<long>(pathname),
+                reinterpret_cast<long>(buf), AT_SYMLINK_NOFOLLOW));
+    }
     char temp[PATH_MAX];
     const char *relocated_path = relocate_metadata_path_with_dirfd(AT_FDCWD, pathname, temp, sizeof(temp));
     limbus_log_io_path("lstat", pathname, relocated_path);
@@ -2886,6 +3773,11 @@ HOOK_DEF(int, lstat, const char *pathname, struct stat *buf) {
 
 // int stat(const char *path, struct stat *buf);
 HOOK_DEF(int, stat, const char *pathname, struct stat *buf) {
+    if (is_limbus_forked_child_process()) {
+        return static_cast<int>(limbus_raw_syscall_errno6(
+                __NR_newfstatat, AT_FDCWD, reinterpret_cast<long>(pathname),
+                reinterpret_cast<long>(buf), 0));
+    }
     char temp[PATH_MAX];
     const char *relocated_path = relocate_metadata_path_with_dirfd(AT_FDCWD, pathname, temp, sizeof(temp));
     limbus_log_io_path("stat", pathname, relocated_path);
@@ -2932,6 +3824,11 @@ HOOK_DEF(int, fchmod, const char *pathname, mode_t mode) {
 
 // int fstatat(int dirfd, const char *pathname, struct stat *buf, int flags);
 HOOK_DEF(int, fstatat, int dirfd, const char *pathname, struct stat *buf, int flags) {
+    if (is_limbus_forked_child_process()) {
+        return static_cast<int>(limbus_raw_syscall_errno6(
+                __NR_newfstatat, dirfd, reinterpret_cast<long>(pathname),
+                reinterpret_cast<long>(buf), flags));
+    }
     char temp[PATH_MAX];
     const char *relocated_path = relocate_metadata_path_with_dirfd(dirfd, pathname, temp, sizeof(temp));
     limbus_log_io_path("fstatat", pathname, relocated_path);
@@ -2944,6 +3841,9 @@ HOOK_DEF(int, fstatat, int dirfd, const char *pathname, struct stat *buf, int fl
 
 HOOK_DEF(int, fstat, int fd, struct stat *buf)
 {
+    if (is_limbus_forked_child_process()) {
+        return orig_fstat(fd, buf);
+    }
     int ret = -1;
     bool flag = false;
 
@@ -3205,6 +4105,11 @@ HOOK_DEF(int, mkdirat, int dirfd, const char *pathname, mode_t mode) {
 
 // ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz);
 HOOK_DEF(ssize_t, readlinkat, int dirfd, const char *pathname, char *buf, size_t bufsiz) {
+    if (is_limbus_forked_child_process()) {
+        return static_cast<ssize_t>(limbus_raw_syscall_errno6(
+                __NR_readlinkat, dirfd, reinterpret_cast<long>(pathname),
+                reinterpret_cast<long>(buf), static_cast<long>(bufsiz)));
+    }
     char temp[PATH_MAX];
     const char *relocated_path = relocate_path(pathname, temp, sizeof(temp));
     limbus_log_io_path("readlinkat", pathname, relocated_path);
@@ -3239,6 +4144,10 @@ HOOK_DEF(int, truncate, const char *pathname, off_t length) {
 
 // int chdir(const char *path);
 HOOK_DEF(int, chdir, const char *pathname) {
+    if (is_limbus_forked_child_process()) {
+        return static_cast<int>(limbus_raw_syscall_errno6(
+                __NR_chdir, reinterpret_cast<long>(pathname)));
+    }
     char temp[PATH_MAX];
     const char *relocated_path = relocate_path(pathname, temp, sizeof(temp));
     if (__predict_true(relocated_path)) {
@@ -3250,6 +4159,10 @@ HOOK_DEF(int, chdir, const char *pathname) {
 
 // int truncate64(const char *pathname, off_t length);
 HOOK_DEF(int, truncate64, const char *pathname, off_t length) {
+    if (is_limbus_forked_child_process()) {
+        return static_cast<int>(limbus_raw_syscall_errno6(
+                __NR_truncate, reinterpret_cast<long>(pathname), length));
+    }
     char temp[PATH_MAX];
     const char *relocated_path = relocate_path(pathname, temp, sizeof(temp));
     if (__predict_true(relocated_path)) {
@@ -3266,6 +4179,11 @@ HOOK_DEF(int, truncate64, const char *pathname, off_t length) {
 
 
 HOOK_DEF(char *, getcwd, char *buf, size_t size) {
+    if (is_limbus_forked_child_process()) {
+        long raw = limbus_raw_syscall_errno6(
+                __NR_getcwd, reinterpret_cast<long>(buf), static_cast<long>(size));
+        return raw < 0 ? nullptr : buf;
+    }
     long ret = syscall(__NR_getcwd, buf, size);
     if (ret < 0) {
         return nullptr;
@@ -3279,11 +4197,15 @@ HOOK_DEF(char *, getcwd, char *buf, size_t size) {
 
 // int __openat(int fd, const char *pathname, int flags, int mode);
 HOOK_DEF(int, openat, int fd, const char *pathname, int flags, int mode) {
+    if (is_limbus_forked_child_process()) {
+        return static_cast<int>(limbus_raw_syscall_errno6(
+                __NR_openat, fd, reinterpret_cast<long>(pathname), flags, mode));
+    }
     char temp[PATH_MAX];
     const char *relocated_path = relocate_path_with_dirfd(fd, pathname, temp, sizeof(temp));
     limbus_log_io_path("openat", pathname, relocated_path);
     if (__predict_true(relocated_path)) {
-        int fake_fd = redirect_proc_file_guarded(relocated_path, flags, mode);
+        int fake_fd = redirect_proc_file_guarded(relocated_path, flags, mode, __builtin_return_address(0));
         if (fake_fd != 0) {
             return fake_fd;
         }
@@ -3363,6 +4285,9 @@ HOOK_DEF(int, openat, int fd, const char *pathname, int flags, int mode) {
 }
 
 HOOK_DEF(int, close, int __fd) {
+    if (is_limbus_forked_child_process()) {
+        return static_cast<int>(limbus_raw_syscall_errno6(__NR_close, __fd));
+    }
     int ret;
     LOGE("close fd[%d]", __fd);
     xdja::zs::sp<virtualFileDescribe> vfd(virtualFileDescribeSet::getVFDSet().get(__fd));
@@ -3538,12 +4463,161 @@ static char **relocate_envp(const char *pathname, char *const envp[]) {
 
 
 // int (*origin_execve)(const char *pathname, char *const argv[], char *const envp[]);
+// build 291：Crashlytics/Crashpad 崩溃处理器由游戏进程 fork/vfork 后 execve 拉起，自 build 286 起
+// 容器子进程不再注入 IO 重定向，处理器按 --database=/data/user/N/com.ProjectMoon.LimbusCompany/...
+// 访问宿主机上不存在的真实目录而失败，游戏既不退出也不恢复。父进程预先算好「游戏视角 → 容器真实」
+// 前缀映射，子进程内只做零分配字符串替换（栈上缓冲），不调用 relocate_path / malloc / 锁。
+static char g_limbus_child_game_prefix[2][96];
+static char g_limbus_child_virtual_prefix[2][PATH_MAX];
+static size_t g_limbus_child_game_prefix_len[2];
+static size_t g_limbus_child_virtual_prefix_len[2];
+static volatile sig_atomic_t g_limbus_child_prefix_ready = 0;
+
+static void limbus_prepare_child_path_relocation() {
+    if (g_limbus_child_prefix_ready != 0 || !is_limbus_container_process()
+            || is_limbus_forked_child_process()) {
+        return;
+    }
+    int user_id = static_cast<int>(getuid() / 100000);
+    snprintf(g_limbus_child_game_prefix[0], sizeof(g_limbus_child_game_prefix[0]),
+             "/data/user/%d/com.ProjectMoon.LimbusCompany/", user_id);
+    snprintf(g_limbus_child_game_prefix[1], sizeof(g_limbus_child_game_prefix[1]),
+             "/data/data/com.ProjectMoon.LimbusCompany/");
+    int ready = 0;
+    for (int i = 0; i < 2; ++i) {
+        char temp[PATH_MAX];
+        const char *relocated = relocate_path(g_limbus_child_game_prefix[i], temp, sizeof(temp));
+        g_limbus_child_game_prefix_len[i] = strlen(g_limbus_child_game_prefix[i]);
+        g_limbus_child_virtual_prefix_len[i] = 0;
+        if (relocated == nullptr || strcmp(relocated, g_limbus_child_game_prefix[i]) == 0) {
+            continue;
+        }
+        size_t relocated_len = strlen(relocated);
+        if (relocated_len == 0 || relocated_len + 2 >= sizeof(g_limbus_child_virtual_prefix[i])) {
+            continue;
+        }
+        memcpy(g_limbus_child_virtual_prefix[i], relocated, relocated_len + 1);
+        if (g_limbus_child_virtual_prefix[i][relocated_len - 1] != '/') {
+            g_limbus_child_virtual_prefix[i][relocated_len++] = '/';
+            g_limbus_child_virtual_prefix[i][relocated_len] = '\0';
+        }
+        g_limbus_child_virtual_prefix_len[i] = relocated_len;
+        ++ready;
+    }
+    __sync_synchronize();
+    g_limbus_child_prefix_ready = ready > 0 ? 1 : -1;
+    ALOGE("Limbus child exec relocation >>> prepared ready=%d game=%s virtual=%s",
+          ready,
+          g_limbus_child_game_prefix[0],
+          g_limbus_child_virtual_prefix_len[0] > 0 ? g_limbus_child_virtual_prefix[0] : "(none)");
+}
+
+static bool limbus_child_starts_with(const char *value, const char *prefix, size_t prefix_len) {
+    if (value == nullptr || prefix_len == 0) {
+        return false;
+    }
+    for (size_t i = 0; i < prefix_len; ++i) {
+        if (value[i] != prefix[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool limbus_child_argv_is_crash_handler(char *const argv[]) {
+    if (argv == nullptr) {
+        return false;
+    }
+    for (int i = 0; i < 4 && argv[i] != nullptr; ++i) {
+        const char *arg = argv[i];
+        for (const char *p = arg; *p != '\0'; ++p) {
+            if ((p[0] == 'c' && limbus_child_starts_with(p, "crashlytics", 11))
+                    || (p[0] == 'c' && limbus_child_starts_with(p, "crashpad", 8))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static constexpr int kLimbusChildArgvLimit = 64;
+static constexpr int kLimbusChildRewriteLimit = 4;
+
+// 仅在 fork/vfork 子进程内调用：零堆分配、零锁。返回替换条数，0 表示保持原 argv。
+static int limbus_rewrite_child_crash_handler_argv(char *const argv[],
+                                                   char **out_argv,
+                                                   char (*storage)[PATH_MAX + 64]) {
+    if (g_limbus_child_prefix_ready != 1 || !limbus_child_argv_is_crash_handler(argv)) {
+        return 0;
+    }
+    int count = 0;
+    while (argv[count] != nullptr) {
+        if (count + 1 >= kLimbusChildArgvLimit) {
+            return 0;
+        }
+        out_argv[count] = argv[count];
+        ++count;
+    }
+    out_argv[count] = nullptr;
+    int rewrites = 0;
+    for (int i = 1; i < count && rewrites < kLimbusChildRewriteLimit; ++i) {
+        const char *arg = argv[i];
+        size_t value_offset = 0;
+        if (arg[0] == '-' && arg[1] == '-') {
+            const char *eq = arg;
+            while (*eq != '\0' && *eq != '=') ++eq;
+            if (*eq != '=') continue;
+            value_offset = static_cast<size_t>(eq - arg) + 1;
+        }
+        const char *value = arg + value_offset;
+        for (int prefix = 0; prefix < 2; ++prefix) {
+            size_t game_len = g_limbus_child_game_prefix_len[prefix];
+            size_t virtual_len = g_limbus_child_virtual_prefix_len[prefix];
+            if (virtual_len == 0
+                    || !limbus_child_starts_with(value, g_limbus_child_game_prefix[prefix], game_len)) {
+                continue;
+            }
+            const char *rest = value + game_len;
+            size_t rest_len = 0;
+            while (rest[rest_len] != '\0') ++rest_len;
+            if (value_offset + virtual_len + rest_len + 1 > sizeof(storage[rewrites])) {
+                break;
+            }
+            char *dst = storage[rewrites];
+            memcpy(dst, arg, value_offset);
+            memcpy(dst + value_offset, g_limbus_child_virtual_prefix[prefix], virtual_len);
+            memcpy(dst + value_offset + virtual_len, rest, rest_len + 1);
+            out_argv[i] = dst;
+            ++rewrites;
+            break;
+        }
+    }
+    return rewrites;
+}
+
 HOOK_DEF(int, execve, const char *pathname, char *argv[], char *const envp[]) {
+    if (is_limbus_forked_child_process()) {
+        // vfork/fork 子进程严禁调用 relocate_envp（内含 fopen/malloc/strdup）或修改父进程共享状态，
+        // 先用纯 svc #0 零分配落盘取证，再直接直通内核 __NR_execve。
+        char *rewritten_argv[kLimbusChildArgvLimit];
+        char rewrite_storage[kLimbusChildRewriteLimit][PATH_MAX + 64];
+        int rewrites = limbus_rewrite_child_crash_handler_argv(argv, rewritten_argv, rewrite_storage);
+        char *const *exec_argv = rewrites > 0 ? rewritten_argv : argv;
+        limbus_record_child_execve_trace(pathname, exec_argv, rewrites);
+        return static_cast<int>(limbus_raw_syscall_errno6(
+                __NR_execve,
+                reinterpret_cast<long>(pathname),
+                reinterpret_cast<long>(exec_argv),
+                reinterpret_cast<long>(envp)));
+    }
     char temp[PATH_MAX];
     const char *relocated_path = relocate_path(pathname, temp, sizeof(temp));
     if (!relocated_path) {
         errno = EACCES;
         return -1;
+    }
+    if (is_limbus_container_process()) {
+        return static_cast<int>(syscall(__NR_execve, relocated_path, argv, envp));
     }
 
     char **relocated_envp = relocate_envp(relocated_path, envp);
@@ -3594,6 +4668,9 @@ HOOK_DEF(pid_t, vfork) {
 }
 
 HOOK_DEF(ssize_t, pread64, int fd, void* buf, size_t count, off64_t offset) {
+    if (is_limbus_forked_child_process()) {
+        return orig_pread64(fd, buf, count, offset);
+    }
     ssize_t ret = 0;
     bool flag = false;
 
@@ -3620,6 +4697,9 @@ HOOK_DEF(ssize_t, pread64, int fd, void* buf, size_t count, off64_t offset) {
 }
 
 HOOK_DEF(ssize_t, pwrite64, int fd, const void *buf, size_t count, off64_t offset) {
+    if (is_limbus_forked_child_process()) {
+        return orig_pwrite64(fd, buf, count, offset);
+    }
     ssize_t ret = 0;
     bool flag = false;
 
@@ -3644,6 +4724,10 @@ HOOK_DEF(ssize_t, pwrite64, int fd, const void *buf, size_t count, off64_t offse
 }
 
 HOOK_DEF(ssize_t, read, int fd, void *buf, size_t count) {
+    if (is_limbus_forked_child_process()) {
+        return static_cast<ssize_t>(limbus_raw_syscall_errno6(
+                __NR_read, fd, reinterpret_cast<long>(buf), static_cast<long>(count)));
+    }
     ssize_t ret = 0;
     bool flag = false;
 
@@ -3669,6 +4753,9 @@ HOOK_DEF(ssize_t, read, int fd, void *buf, size_t count) {
 }
 
 HOOK_DEF(size_t, fread, void *ptr, size_t size, size_t nmemb, FILE *stream) {
+    if (is_limbus_forked_child_process()) {
+        return orig_fread(ptr, size, nmemb, stream);
+    }
     size_t ret = orig_fread(ptr, size, nmemb, stream);
     size_t requested = 0;
     if (size != 0 && nmemb <= SIZE_MAX / size) {
@@ -3690,6 +4777,9 @@ HOOK_DEF(size_t, fread, void *ptr, size_t size, size_t nmemb, FILE *stream) {
 }
 
 HOOK_DEF(size_t, fread_unlocked, void *ptr, size_t size, size_t nmemb, FILE *stream) {
+    if (is_limbus_forked_child_process()) {
+        return orig_fread_unlocked(ptr, size, nmemb, stream);
+    }
     size_t ret = orig_fread_unlocked(ptr, size, nmemb, stream);
     size_t requested = 0;
     if (size != 0 && nmemb <= SIZE_MAX / size) {
@@ -3711,6 +4801,9 @@ HOOK_DEF(size_t, fread_unlocked, void *ptr, size_t size, size_t nmemb, FILE *str
 }
 
 HOOK_DEF(char *, fgets, char *s, int size, FILE *stream) {
+    if (is_limbus_forked_child_process()) {
+        return orig_fgets(s, size, stream);
+    }
     char *ret = orig_fgets(s, size, stream);
     ssize_t bytes = ret != nullptr ? static_cast<ssize_t>(strlen(s)) : 0;
     limbus_record_localize_stream_read("fgets", stream,
@@ -3720,6 +4813,10 @@ HOOK_DEF(char *, fgets, char *s, int size, FILE *stream) {
 }
 
 HOOK_DEF(ssize_t, write, int fd, const void* buf, size_t count) {
+    if (is_limbus_forked_child_process()) {
+        return static_cast<ssize_t>(limbus_raw_syscall_errno6(
+                __NR_write, fd, reinterpret_cast<long>(buf), static_cast<long>(count)));
+    }
     ssize_t ret = 0;
     bool flag = false;
 
@@ -3745,6 +4842,10 @@ HOOK_DEF(ssize_t, write, int fd, const void* buf, size_t count) {
 }
 
 HOOK_DEF(int, munmap, void *addr, size_t length) {
+    if (is_limbus_forked_child_process()) {
+        return static_cast<int>(limbus_raw_syscall_errno6(
+                __NR_munmap, reinterpret_cast<long>(addr), static_cast<long>(length)));
+    }
     int ret = -1;
 
     MmapFileInfo *fileInfo = 0;
@@ -3780,6 +4881,10 @@ HOOK_DEF(int, munmap, void *addr, size_t length) {
 }
 
 HOOK_DEF(int, msync, void *addr, size_t size, int flags) {
+    if (is_limbus_forked_child_process()) {
+        return static_cast<int>(limbus_raw_syscall_errno6(
+                __NR_msync, reinterpret_cast<long>(addr), static_cast<long>(size), flags));
+    }
     int ret = -1;
 
     MmapFileInfo *fileInfo = 0;
@@ -3815,6 +4920,17 @@ HOOK_DEF(int, msync, void *addr, size_t size, int flags) {
 }
 
 HOOK_DEF(void *, mmap, void *addr, size_t length, int prot,int flags, int fd, size_t pgoffset) {
+    if (is_limbus_forked_child_process()) {
+        long raw = limbus_raw_syscall_errno6(
+                __NR_mmap,
+                reinterpret_cast<long>(addr),
+                static_cast<long>(length),
+                prot,
+                flags,
+                fd,
+                static_cast<long>(pgoffset));
+        return raw == -1 ? MAP_FAILED : reinterpret_cast<void *>(raw);
+    }
     void * ret = 0;
     bool flag = false;
 
@@ -3875,6 +4991,9 @@ HOOK_DEF(void *, mmap, void *addr, size_t length, int prot,int flags, int fd, si
 
 HOOK_DEF(off_t, lseek, int fd, off_t offset, int whence)
 {
+    if (is_limbus_forked_child_process()) {
+        return orig_lseek(fd, offset, whence);
+    }
     off_t ret;
     bool flag = false;
 
@@ -3904,6 +5023,9 @@ HOOK_DEF(int, __llseek, unsigned int fd, unsigned long offset_high,
          unsigned long offset_low, off64_t *result,
          unsigned int whence)
 {
+    if (is_limbus_forked_child_process()) {
+        return orig___llseek(fd, offset_high, offset_low, result, whence);
+    }
     bool flag = false;
 
     int ret;
@@ -3938,6 +5060,9 @@ HOOK_DEF(int, __llseek, unsigned int fd, unsigned long offset_high,
 //int ftruncate64(int, off_t)
 HOOK_DEF(int, ftruncate64, int fd, off64_t length)
 {
+    if (is_limbus_forked_child_process()) {
+        return orig_ftruncate64(fd, length);
+    }
     int ret;
     bool flag = false;
 
@@ -3965,6 +5090,9 @@ HOOK_DEF(int, ftruncate64, int fd, off64_t length)
 //ssize_t sendfile(int out_fd, int in_fd, off_t* offset, size_t count)
 HOOK_DEF(ssize_t, sendfile, int out_fd, int in_fd, off_t* offset, size_t count)
 {
+    if (is_limbus_forked_child_process()) {
+        return orig_sendfile(out_fd, in_fd, offset, count);
+    }
     ssize_t ret;
 
     off_t off = 0;
@@ -4295,6 +5423,9 @@ HOOK_DEF(ssize_t, sendfile64, int out_fd, int in_fd, off64_t* offset, size_t cou
 //int dup(int oldfd);
 HOOK_DEF(int, dup, int oldfd)
 {
+    if (is_limbus_forked_child_process()) {
+        return static_cast<int>(limbus_raw_syscall_errno6(__NR_dup, oldfd));
+    }
     int ret = static_cast<int>(syscall(__NR_dup, oldfd));
 
     zString path, path2;
@@ -4358,13 +5489,22 @@ HOOK_DEF(int, dup, int oldfd)
 //int dup3(int oldfd, int newfd, int flags);
 HOOK_DEF(int, dup3, int oldfd, int newfd, int flags)
 {
+    if (is_limbus_forked_child_process()) {
+        return static_cast<int>(limbus_raw_syscall_errno6(__NR_dup3, oldfd, newfd, flags));
+    }
     return static_cast<int>(syscall(__NR_dup3, oldfd, newfd, flags));
 }
 
 HOOK_DEF(int, fcntl, int fd, int cmd, ...) {
     va_list arg;
-    int ret = -1;
     va_start (arg, cmd);
+    if (is_limbus_forked_child_process()) {
+        void *target = va_arg(arg, void *);
+        va_end(arg);
+        return static_cast<int>(limbus_raw_syscall_errno6(
+                __NR_fcntl, fd, cmd, reinterpret_cast<long>(target)));
+    }
+    int ret = -1;
     switch (cmd) {
         case F_DUPFD:
         case F_DUPFD_CLOEXEC: {
@@ -4532,6 +5672,11 @@ HOOK_DEF(int, getaddrinfo,const char *__node, const char *__service, const struc
 
 HOOK_DEF(ssize_t, sendto, int fd, const void *buf, size_t n, int flags, struct sockaddr *dst_addr,
          socklen_t dst_addr_length) {
+    if (is_limbus_forked_child_process()) {
+        return static_cast<ssize_t>(limbus_raw_syscall_errno6(
+                __NR_sendto, fd, reinterpret_cast<long>(buf), static_cast<long>(n),
+                flags, reinterpret_cast<long>(dst_addr), static_cast<long>(dst_addr_length)));
+    }
     ssize_t ret = -1;
     if (is_limbus_container_process() && getNetWorkState()) {
         ret = syscall(__NR_sendto, fd, buf, n, flags, dst_addr, dst_addr_length);
@@ -4567,6 +5712,10 @@ HOOK_DEF(ssize_t, sendto, int fd, const void *buf, size_t n, int flags, struct s
 }
 
 HOOK_DEF(int, connect, int sd, struct sockaddr *addr, socklen_t socklen) {
+    if (is_limbus_forked_child_process()) {
+        return static_cast<int>(limbus_raw_syscall_errno6(
+                __NR_connect, sd, reinterpret_cast<long>(addr), static_cast<long>(socklen)));
+    }
     int ret = -1;
     if (is_limbus_container_process()) {
         char target[INET6_ADDRSTRLEN + 24] = {};
@@ -4683,7 +5832,7 @@ static long limbus_direct_openat(int dirfd, const char *pathname, int flags, mod
         errno = EACCES;
         return -1;
     }
-    int fake_fd = redirect_proc_file_guarded(relocated_path, flags, mode);
+    int fake_fd = redirect_proc_file_guarded(relocated_path, flags, mode, __builtin_return_address(0));
     if (fake_fd != 0) {
         ALOGE("Limbus direct openat >>> redirected path=%s fd=%d", pathname, fake_fd);
         limbus_record_localize_open("direct_openat_fake", pathname, relocated_path, fake_fd, flags, __builtin_return_address(0));
@@ -4995,6 +6144,9 @@ int maintainLimbusAppSealingPatches() {
     }
     maintain_limbus_sigill_guard();
     maintain_limbus_sigsegv_guard();
+    maintain_limbus_fatal_signal_recorders();
+    limbus_prepare_child_path_relocation();
+    maintain_limbus_hook_integrity();
     constexpr uint32_t k50048CleanupBranch = 0x1400010d;
     auto *target = reinterpret_cast<volatile uint32_t *>(base + 0x4e564);
     uint32_t before = *target;
@@ -5299,6 +6451,9 @@ void scanLimbusNativeSyscalls(const char *nativeLibraryDir) {
     } else {
         // 原生保护库可能绕过 libc 直接替换信号处理器，因此每轮加载扫描结束后都校正一次。
         maintain_limbus_sigsegv_guard();
+        maintain_limbus_fatal_signal_recorders();
+        limbus_prepare_child_path_relocation();
+        maintain_limbus_hook_integrity();
     }
     int active = g_limbus_signal_module_active == 0 ? 0 : 1;
     if (any_newly_scanned || g_limbus_signal_module_counts[active] == 0) {
@@ -5442,6 +6597,7 @@ void startIOHook(int api_level) {
 
     if (handle) {
         init_limbus_container_process_flag();
+        init_limbus_liblog_range();
         if (is_limbus_container_process()) {
             // 提前启用 PR_SET_DUMPABLE，避免 isDebuggable=false 导致启动初期在 HyperOS 等
             // 系统上 /proc/self/maps 读空及 crash_dump64 权限拒绝（AppSealing 自身随后也会设置）。
@@ -5505,7 +6661,13 @@ void startIOHook(int api_level) {
         HOOK_SYMBOL(handle, fread);
         HOOK_SYMBOL(handle, fread_unlocked);
         HOOK_SYMBOL(handle, fgets);
-        HOOK_SYMBOL(handle, vfork);
+        if (is_limbus_container_process()) {
+            // 保留原生 bionic vfork()，避免多线程 ART/Unity 进程中被强转为 fork() 引发
+            // pthread_atfork 与互斥锁继承死锁（UNIXProcess_forkAndExec 卡死在 pipe_read）。
+            ALOGE("IO hook >>> skip libc vfork hook for Limbus container to keep native vfork");
+        } else {
+            HOOK_SYMBOL(handle, vfork);
+        }
         HOOK_SYMBOL(handle, faccessat);
         HOOK_SYMBOL(handle, openat);
         HOOK_SYMBOL(handle, fchmodat);
@@ -5588,4 +6750,754 @@ IOUniformer::startUniformer(const char *so_path, const char *so_path_64, const c
     // otherwise A64HookFunction tries to relocate an already patched prologue
     // and can crash in __fix_instructions during process startup.
     activate_limbus_translation_lifecycle_hook();
+}
+
+#if defined(__aarch64__)
+namespace {
+
+constexpr int kLimbusDumpMaxFpFrames = 16;
+constexpr int kLimbusDumpMaxStackWords = 64;
+
+struct LimbusThreadDumpCapture {
+    uintptr_t pc = 0;
+    uintptr_t lr = 0;
+    uintptr_t sp = 0;
+    uintptr_t fp = 0;
+    uintptr_t x0 = 0;
+    uintptr_t x1 = 0;
+    uintptr_t x2 = 0;
+    uintptr_t x3 = 0;
+    int fp_frame_count = 0;
+    uintptr_t fp_frames[kLimbusDumpMaxFpFrames] = {};
+    int stack_word_count = 0;
+    uintptr_t stack_words[kLimbusDumpMaxStackWords] = {};
+};
+
+struct LimbusDumpMapEntry {
+    uintptr_t start = 0;
+    uintptr_t end = 0;
+    uintptr_t file_offset = 0;
+    bool executable = false;
+    std::string path;
+};
+
+static std::atomic_flag g_limbus_thread_dump_busy = ATOMIC_FLAG_INIT;
+static std::atomic<pid_t> g_limbus_dump_target_tid{0};
+static std::atomic<int> g_limbus_dump_done{0};
+static LimbusThreadDumpCapture g_limbus_dump_capture;
+
+static void limbus_thread_dump_signal_handler(int, siginfo_t *, void *ucontext_ptr) {
+    pid_t current_tid = static_cast<pid_t>(limbus_signal_raw_syscall4(__NR_gettid, 0, 0, 0, 0));
+    if (current_tid <= 0 || current_tid != g_limbus_dump_target_tid.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (ucontext_ptr == nullptr) {
+        g_limbus_dump_done.store(1, std::memory_order_release);
+        return;
+    }
+
+    const auto *uc = reinterpret_cast<const ucontext_t *>(ucontext_ptr);
+    LimbusThreadDumpCapture &cap = g_limbus_dump_capture;
+    cap.pc = static_cast<uintptr_t>(uc->uc_mcontext.pc);
+    cap.lr = static_cast<uintptr_t>(uc->uc_mcontext.regs[30]);
+    cap.sp = static_cast<uintptr_t>(uc->uc_mcontext.sp);
+    cap.fp = static_cast<uintptr_t>(uc->uc_mcontext.regs[29]);
+    cap.x0 = static_cast<uintptr_t>(uc->uc_mcontext.regs[0]);
+    cap.x1 = static_cast<uintptr_t>(uc->uc_mcontext.regs[1]);
+    cap.x2 = static_cast<uintptr_t>(uc->uc_mcontext.regs[2]);
+    cap.x3 = static_cast<uintptr_t>(uc->uc_mcontext.regs[3]);
+    cap.fp_frame_count = 0;
+    cap.stack_word_count = 0;
+
+    // 沿 ARM64 帧指针链安全回溯；仅读取当前栈区间内、8 字节对齐且经 mincore 验证已映射的地址。
+    uintptr_t stack_low = cap.sp;
+    uintptr_t stack_high = (stack_low <= UINTPTR_MAX - (512U * 1024U))
+            ? (stack_low + (512U * 1024U))
+            : UINTPTR_MAX;
+    uintptr_t walk_fp = cap.fp;
+    for (int depth = 0; depth < kLimbusDumpMaxFpFrames; ++depth) {
+        if (walk_fp == 0
+                || (walk_fp & 0x7U) != 0
+                || walk_fp < stack_low
+                || walk_fp > stack_high - 16U
+                || !limbus_signal_is_mapped(walk_fp)
+                || !limbus_signal_is_mapped(walk_fp + 8U)) {
+            break;
+        }
+        const auto *frame = reinterpret_cast<const uintptr_t *>(walk_fp);
+        uintptr_t next_fp = frame[0];
+        uintptr_t ret_addr = frame[1];
+        if (ret_addr == 0) {
+            break;
+        }
+        cap.fp_frames[cap.fp_frame_count++] = ret_addr;
+        if (next_fp <= walk_fp || next_fp > stack_high - 16U) {
+            break;
+        }
+        walk_fp = next_fp;
+    }
+
+    // 拷贝栈顶 512 字节槽位，供外部线程对照可执行映射段补充无帧指针驱动库（如 GLES/Codec）的返回地址。
+    uintptr_t aligned_sp = cap.sp & ~static_cast<uintptr_t>(0x7U);
+    for (int i = 0; i < kLimbusDumpMaxStackWords; ++i) {
+        uintptr_t slot = aligned_sp + static_cast<uintptr_t>(i) * sizeof(uintptr_t);
+        if (slot < aligned_sp || !limbus_signal_is_mapped(slot)) {
+            break;
+        }
+        cap.stack_words[cap.stack_word_count++] = *reinterpret_cast<const uintptr_t *>(slot);
+    }
+
+    g_limbus_dump_done.store(1, std::memory_order_release);
+}
+
+static std::string limbus_dump_read_proc_text(const char *path) {
+    long fd = limbus_signal_raw_syscall4(
+            __NR_openat,
+            AT_FDCWD,
+            reinterpret_cast<long>(path),
+            O_RDONLY | O_CLOEXEC,
+            0);
+    if (fd < 0) {
+        return "";
+    }
+    char buf[256];
+    long n = limbus_signal_raw_syscall4(
+            __NR_read,
+            fd,
+            reinterpret_cast<long>(buf),
+            static_cast<long>(sizeof(buf) - 1),
+            0);
+    limbus_signal_raw_syscall4(__NR_close, fd, 0, 0, 0);
+    if (n <= 0) {
+        return "";
+    }
+    buf[n] = '\0';
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == '\0')) {
+        buf[--n] = '\0';
+    }
+    return std::string(buf);
+}
+
+static char limbus_dump_parse_stat_state(const std::string &stat_text) {
+    size_t rparen = stat_text.rfind(')');
+    if (rparen == std::string::npos || rparen + 2 >= stat_text.size()) {
+        return '?';
+    }
+    return stat_text[rparen + 2];
+}
+
+static std::string limbus_dump_read_status_summary(const char *status_path) {
+    long fd = limbus_signal_raw_syscall4(
+            __NR_openat,
+            AT_FDCWD,
+            reinterpret_cast<long>(status_path),
+            O_RDONLY | O_CLOEXEC,
+            0);
+    if (fd < 0) {
+        return "";
+    }
+    char buf[4096];
+    long n = limbus_signal_raw_syscall4(
+            __NR_read,
+            fd,
+            reinterpret_cast<long>(buf),
+            static_cast<long>(sizeof(buf) - 1),
+            0);
+    limbus_signal_raw_syscall4(__NR_close, fd, 0, 0, 0);
+    if (n <= 0) {
+        return "";
+    }
+    buf[n] = '\0';
+    static const char *const kKeys[] = {
+            "State:",
+            "Pid:",
+            "PPid:",
+            "TracerPid:",
+            "Threads:",
+            "SigBlk:",
+            "SigIgn:",
+            "SigCgt:",
+    };
+    std::string summary;
+    const char *cursor = buf;
+    while (*cursor != '\0') {
+        const char *nl = strchr(cursor, '\n');
+        size_t line_len = nl != nullptr ? static_cast<size_t>(nl - cursor) : strlen(cursor);
+        for (const char *key : kKeys) {
+            size_t klen = strlen(key);
+            if (line_len >= klen && memcmp(cursor, key, klen) == 0) {
+                const char *val = cursor + klen;
+                const char *line_end = cursor + line_len;
+                while (val < line_end && (*val == ' ' || *val == '\t')) {
+                    ++val;
+                }
+                if (!summary.empty()) {
+                    summary.push_back(' ');
+                }
+                summary.append(key);
+                summary.append(val, static_cast<size_t>(line_end - val));
+                break;
+            }
+        }
+        if (nl == nullptr) {
+            break;
+        }
+        cursor = nl + 1;
+    }
+    return summary;
+}
+
+static std::string limbus_dump_read_tracer_pid(const char *status_path) {
+    long fd = limbus_signal_raw_syscall4(
+            __NR_openat,
+            AT_FDCWD,
+            reinterpret_cast<long>(status_path),
+            O_RDONLY | O_CLOEXEC,
+            0);
+    if (fd < 0) {
+        return "?";
+    }
+    char buf[2048];
+    long n = limbus_signal_raw_syscall4(
+            __NR_read,
+            fd,
+            reinterpret_cast<long>(buf),
+            static_cast<long>(sizeof(buf) - 1),
+            0);
+    limbus_signal_raw_syscall4(__NR_close, fd, 0, 0, 0);
+    if (n <= 0) {
+        return "?";
+    }
+    buf[n] = '\0';
+    const char *pos = strstr(buf, "TracerPid:");
+    if (pos == nullptr) {
+        return "?";
+    }
+    pos += 10;
+    while (*pos == ' ' || *pos == '\t') {
+        ++pos;
+    }
+    const char *end = pos;
+    while (*end >= '0' && *end <= '9') {
+        ++end;
+    }
+    return end > pos ? std::string(pos, static_cast<size_t>(end - pos)) : "?";
+}
+
+static bool limbus_dump_should_sample_thread(pid_t pid, pid_t tid, const std::string &comm, char state) {
+    if (tid == pid) {
+        return true;
+    }
+    if (state == 'D' || state == 't' || state == 'T') {
+        return true;
+    }
+    static const char *const kKeywords[] = {
+            "Unity",
+            "RenderThread",
+            "FMOD",
+            "Audio",
+            "MediaCodec",
+            "Codec",
+            "GLThread",
+            "Adreno",
+            "Swappy",
+            "Surface",
+            "Binder:intercep",
+            "Thread-18",
+            "Thread-26",
+            "Thread-27",
+    };
+    for (const char *kw : kKeywords) {
+        if (comm.find(kw) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static std::vector<LimbusDumpMapEntry> limbus_dump_load_proc_maps() {
+    std::vector<LimbusDumpMapEntry> entries;
+    long fd = limbus_signal_raw_syscall4(
+            __NR_openat,
+            AT_FDCWD,
+            reinterpret_cast<long>("/proc/self/maps"),
+            O_RDONLY | O_CLOEXEC,
+            0);
+    if (fd < 0) {
+        return entries;
+    }
+    std::string content;
+    char buf[4096];
+    for (;;) {
+        long n = limbus_signal_raw_syscall4(
+                __NR_read,
+                fd,
+                reinterpret_cast<long>(buf),
+                static_cast<long>(sizeof(buf)),
+                0);
+        if (n <= 0) {
+            break;
+        }
+        content.append(buf, static_cast<size_t>(n));
+        if (content.size() > 2 * 1024 * 1024) {
+            break;
+        }
+    }
+    limbus_signal_raw_syscall4(__NR_close, fd, 0, 0, 0);
+
+    size_t pos = 0;
+    while (pos < content.size()) {
+        size_t nl = content.find('\n', pos);
+        if (nl == std::string::npos) {
+            nl = content.size();
+        }
+        std::string line = content.substr(pos, nl - pos);
+        pos = nl + 1;
+
+        unsigned long long start = 0;
+        unsigned long long end = 0;
+        unsigned long long offset = 0;
+        char perms[8] = {};
+        int path_offset = 0;
+        if (sscanf(line.c_str(), "%llx-%llx %7s %llx %*x:%*x %*u %n",
+                   &start, &end, perms, &offset, &path_offset) >= 4) {
+            LimbusDumpMapEntry entry;
+            entry.start = static_cast<uintptr_t>(start);
+            entry.end = static_cast<uintptr_t>(end);
+            entry.file_offset = static_cast<uintptr_t>(offset);
+            entry.executable = (perms[2] == 'x');
+            if (path_offset > 0 && static_cast<size_t>(path_offset) < line.size()) {
+                const char *p = line.c_str() + path_offset;
+                while (*p == ' ') {
+                    ++p;
+                }
+                entry.path = p;
+            }
+            entries.push_back(std::move(entry));
+        }
+    }
+    return entries;
+}
+
+static const LimbusDumpMapEntry *limbus_dump_find_map_exact(
+        const std::vector<LimbusDumpMapEntry> &maps,
+        uintptr_t addr) {
+    if (addr == 0) {
+        return nullptr;
+    }
+    size_t lo = 0;
+    size_t hi = maps.size();
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (addr < maps[mid].start) {
+            hi = mid;
+        } else if (addr >= maps[mid].end) {
+            lo = mid + 1;
+        } else {
+            return &maps[mid];
+        }
+    }
+    return nullptr;
+}
+
+static const LimbusDumpMapEntry *limbus_dump_find_map(
+        const std::vector<LimbusDumpMapEntry> &maps,
+        uintptr_t addr,
+        uintptr_t *resolved_addr = nullptr) {
+    const LimbusDumpMapEntry *entry = limbus_dump_find_map_exact(maps, addr);
+    if (entry != nullptr) {
+        if (resolved_addr != nullptr) {
+            *resolved_addr = addr;
+        }
+        return entry;
+    }
+    // Android 15+ ARM64 系统库启用 PAC 后，栈上保存的返回地址高位会携带签名标签；
+    // 按 48-bit VA 与 39-bit VA 顺序剥离高位标签后重新匹配 /proc/self/maps。
+    if ((addr >> 39U) != 0) {
+        static const uintptr_t kVaMasks[] = {
+                static_cast<uintptr_t>(0x0000FFFFFFFFFFFFULL),
+                static_cast<uintptr_t>(0x0000007FFFFFFFFFULL),
+        };
+        for (uintptr_t mask : kVaMasks) {
+            uintptr_t stripped = addr & mask;
+            if (stripped != addr && stripped != 0) {
+                entry = limbus_dump_find_map_exact(maps, stripped);
+                if (entry != nullptr) {
+                    if (resolved_addr != nullptr) {
+                        *resolved_addr = stripped;
+                    }
+                    return entry;
+                }
+            }
+        }
+    }
+    return nullptr;
+}
+
+static std::string limbus_dump_format_addr(
+        const std::vector<LimbusDumpMapEntry> &maps,
+        uintptr_t addr) {
+    char hex[32];
+    if (addr == 0) {
+        return "0x0";
+    }
+    uintptr_t resolved = addr;
+    const LimbusDumpMapEntry *entry = limbus_dump_find_map(maps, addr, &resolved);
+    if (entry == nullptr) {
+        snprintf(hex, sizeof(hex), "0x%lx", static_cast<unsigned long>(addr));
+        return std::string(hex);
+    }
+    const char *label = "<anon>";
+    if (!entry->path.empty()) {
+        const char *slash = strrchr(entry->path.c_str(), '/');
+        label = (slash != nullptr && slash[1] != '\0') ? (slash + 1) : entry->path.c_str();
+    }
+    uintptr_t file_rel = entry->file_offset + (resolved - entry->start);
+    snprintf(hex, sizeof(hex), "%s+0x%lx", label, static_cast<unsigned long>(file_rel));
+    return std::string(hex);
+}
+
+static void limbus_persist_thread_dump(const std::string &payload) {
+    if (payload.empty()) {
+        return;
+    }
+    static const char *const kPaths[] = {
+            "/data/user/0/io.limbuspe.box/no_backup/diagnostics/runtime-thread_dump.log",
+            "/data/data/io.limbuspe.box/no_backup/diagnostics/runtime-thread_dump.log",
+    };
+    for (const char *path : kPaths) {
+        long fd = limbus_signal_raw_syscall4(
+                __NR_openat,
+                AT_FDCWD,
+                reinterpret_cast<long>(path),
+                O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC,
+                0600);
+        if (fd >= 0) {
+            size_t written = 0;
+            while (written < payload.size()) {
+                long n = limbus_signal_raw_syscall4(
+                        __NR_write,
+                        fd,
+                        reinterpret_cast<long>(payload.data() + written),
+                        static_cast<long>(payload.size() - written),
+                        0);
+                if (n <= 0) {
+                    break;
+                }
+                written += static_cast<size_t>(n);
+            }
+            limbus_signal_raw_syscall4(__NR_close, fd, 0, 0, 0);
+            break;
+        }
+    }
+}
+
+static int limbus_raw_sigaction(int signum, const struct sigaction *act, struct sigaction *oldact) {
+    if (orig_sigaction != nullptr) {
+        return orig_sigaction(signum, act, oldact);
+    }
+    return sigaction(signum, act, oldact);
+}
+
+} // namespace
+#endif
+
+int dumpLimbusThreadBacktraces(const char *reason) {
+#if !defined(__aarch64__)
+    (void) reason;
+    return 0;
+#else
+    if (g_limbus_thread_dump_busy.test_and_set(std::memory_order_acquire)) {
+        return 0;
+    }
+
+    pid_t pid = getpid();
+    pid_t self_tid = static_cast<pid_t>(syscall(__NR_gettid));
+    const char *safe_reason = (reason != nullptr && reason[0] != '\0') ? reason : "unspecified";
+
+    struct timespec now = {};
+    clock_gettime(CLOCK_REALTIME, &now);
+
+    std::vector<LimbusDumpMapEntry> maps = limbus_dump_load_proc_maps();
+
+    struct TargetThread {
+        pid_t tid;
+        std::string comm;
+        char state;
+        std::string wchan;
+    };
+    std::vector<TargetThread> targets;
+    std::string all_threads_report;
+    int all_thread_count = 0;
+
+    DIR *dir = opendir("/proc/self/task");
+    if (dir != nullptr) {
+        struct dirent *de = nullptr;
+        while ((de = readdir(dir)) != nullptr) {
+            if (de->d_name[0] < '0' || de->d_name[0] > '9') {
+                continue;
+            }
+            pid_t tid = static_cast<pid_t>(atoi(de->d_name));
+            if (tid <= 0 || tid == self_tid) {
+                continue;
+            }
+            char path[96];
+            snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
+            std::string comm = limbus_dump_read_proc_text(path);
+            snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+            char state = limbus_dump_parse_stat_state(limbus_dump_read_proc_text(path));
+            snprintf(path, sizeof(path), "/proc/self/task/%d/wchan", tid);
+            std::string wchan = limbus_dump_read_proc_text(path);
+            ++all_thread_count;
+            if (all_thread_count <= 256) {
+                char brief[192];
+                snprintf(brief, sizeof(brief), "  all_thread tid=%d comm=%s state=%c wchan=%s\n",
+                         tid,
+                         comm.empty() ? "<unknown>" : comm.c_str(),
+                         state,
+                         wchan.empty() ? "<none>" : wchan.c_str());
+                all_threads_report.append(brief);
+            }
+            if (!limbus_dump_should_sample_thread(pid, tid, comm, state)) {
+                continue;
+            }
+            targets.push_back(TargetThread{tid, std::move(comm), state, std::move(wchan)});
+            if (targets.size() >= 48) {
+                break;
+            }
+        }
+        closedir(dir);
+    }
+
+    int dump_sig = -1;
+    struct sigaction prev_act = {};
+    int sig_start = SIGRTMIN + 6;
+    int sig_end = SIGRTMAX - 2;
+    for (int candidate = sig_start; candidate <= sig_end; ++candidate) {
+        struct sigaction probe = {};
+        if (limbus_raw_sigaction(candidate, nullptr, &probe) == 0) {
+            if ((probe.sa_flags & SA_SIGINFO) == 0
+                    && (probe.sa_handler == SIG_DFL || probe.sa_handler == SIG_IGN)) {
+                struct sigaction install = {};
+                sigemptyset(&install.sa_mask);
+                install.sa_flags = SA_SIGINFO | SA_RESTART;
+                install.sa_sigaction = limbus_thread_dump_signal_handler;
+                if (limbus_raw_sigaction(candidate, &install, &prev_act) == 0) {
+                    dump_sig = candidate;
+                    break;
+                }
+            }
+        }
+    }
+
+    std::string report;
+    char header[256];
+    snprintf(header, sizeof(header),
+             "=== LimbusThreadDump ts=%ld.%03ld pid=%d self_tid=%d reason=%s targets=%zu sig=%d maps=%zu ===\n",
+             static_cast<long>(now.tv_sec),
+             static_cast<long>(now.tv_nsec / 1000000L),
+             pid,
+             self_tid,
+             safe_reason,
+             targets.size(),
+             dump_sig,
+             maps.size());
+    report.append(header);
+    ALOGE("%s", header);
+    std::string self_status = limbus_dump_read_status_summary("/proc/self/status");
+    if (!self_status.empty()) {
+        std::string status_line = "  self_status: " + self_status + "\n";
+        report.append(status_line);
+        ALOGE("LimbusThreadDump:%s", status_line.c_str());
+    }
+
+    int sampled = 0;
+    for (const TargetThread &target : targets) {
+        bool captured = false;
+        LimbusThreadDumpCapture snapshot = {};
+        if (dump_sig > 0) {
+            g_limbus_dump_done.store(0, std::memory_order_relaxed);
+            g_limbus_dump_target_tid.store(target.tid, std::memory_order_release);
+            long rc = syscall(__NR_tgkill, pid, target.tid, dump_sig);
+            if (rc == 0) {
+                for (int wait_step = 0; wait_step < 60; ++wait_step) {
+                    if (g_limbus_dump_done.load(std::memory_order_acquire) != 0) {
+                        captured = true;
+                        snapshot = g_limbus_dump_capture;
+                        break;
+                    }
+                    struct timespec ts = {0, 2000000L}; // 2ms
+                    nanosleep(&ts, nullptr);
+                }
+            }
+            g_limbus_dump_target_tid.store(0, std::memory_order_release);
+        }
+
+        std::string line;
+        char prefix[256];
+        snprintf(prefix, sizeof(prefix),
+                 "  tid=%d comm=%s state=%c wchan=%s",
+                 target.tid,
+                 target.comm.empty() ? "<unknown>" : target.comm.c_str(),
+                 target.state,
+                 target.wchan.empty() ? "<none>" : target.wchan.c_str());
+        line.append(prefix);
+
+        if (captured) {
+            ++sampled;
+            line.append(" pc=");
+            line.append(limbus_dump_format_addr(maps, snapshot.pc));
+            line.append(" lr=");
+            line.append(limbus_dump_format_addr(maps, snapshot.lr));
+            if (snapshot.fp_frame_count > 0) {
+                line.append(" bt=[");
+                for (int i = 0; i < snapshot.fp_frame_count; ++i) {
+                    if (i > 0) {
+                        line.append(" <- ");
+                    }
+                    line.append(limbus_dump_format_addr(maps, snapshot.fp_frames[i]));
+                }
+                line.append("]");
+            }
+            if (snapshot.fp_frame_count < 3 && snapshot.stack_word_count > 0) {
+                int added = 0;
+                std::string stack_rets;
+                for (int i = 0; i < snapshot.stack_word_count && added < 8; ++i) {
+                    uintptr_t w = snapshot.stack_words[i];
+                    const LimbusDumpMapEntry *m = limbus_dump_find_map(maps, w);
+                    if (m != nullptr && m->executable && !m->path.empty()) {
+                        if (added > 0) {
+                            stack_rets.append(", ");
+                        }
+                        stack_rets.append(limbus_dump_format_addr(maps, w));
+                        ++added;
+                    }
+                }
+                if (added > 0) {
+                    line.append(" stack_exec=[");
+                    line.append(stack_rets);
+                    line.append("]");
+                }
+            }
+        } else {
+            line.append(" capture=timeout");
+        }
+        line.push_back('\n');
+        report.append(line);
+        ALOGE("LimbusThreadDump:%s", line.c_str());
+    }
+
+    if (dump_sig > 0) {
+        limbus_raw_sigaction(dump_sig, &prev_act, nullptr);
+    }
+
+    // 全量扫描本 UID 在 /proc 下可见的全部进程（不再只限 c_ppid == pid），
+    // 完整记录 pid/ppid/state/tracer/wchan/comm/cmdline 及 stat 读取失败统计，彻底消除子进程盲区。
+    DIR *proc_dir = opendir("/proc");
+    if (proc_dir != nullptr) {
+        struct dirent *de = nullptr;
+        int listed_count = 0;
+        int total_numeric = 0;
+        int stat_ok = 0;
+        int stat_fail = 0;
+        while ((de = readdir(proc_dir)) != nullptr) {
+            if (de->d_name[0] < '0' || de->d_name[0] > '9') {
+                continue;
+            }
+            pid_t cand_pid = static_cast<pid_t>(atoi(de->d_name));
+            if (cand_pid <= 0) {
+                continue;
+            }
+            ++total_numeric;
+            if (cand_pid == pid) {
+                continue;
+            }
+            char stat_path[64];
+            snprintf(stat_path, sizeof(stat_path), "/proc/%d/stat", cand_pid);
+            std::string stat_text = limbus_dump_read_proc_text(stat_path);
+            size_t rparen = stat_text.rfind(')');
+            if (rparen == std::string::npos || rparen + 2 >= stat_text.size()) {
+                ++stat_fail;
+                continue;
+            }
+            char c_state = '?';
+            int c_ppid = 0;
+            if (sscanf(stat_text.c_str() + rparen + 1, " %c %d", &c_state, &c_ppid) != 2) {
+                ++stat_fail;
+                continue;
+            }
+            ++stat_ok;
+            if (listed_count >= 32) {
+                continue;
+            }
+            char path_buf[64];
+            snprintf(path_buf, sizeof(path_buf), "/proc/%d/comm", cand_pid);
+            std::string c_comm = limbus_dump_read_proc_text(path_buf);
+            snprintf(path_buf, sizeof(path_buf), "/proc/%d/wchan", cand_pid);
+            std::string c_wchan = limbus_dump_read_proc_text(path_buf);
+            snprintf(path_buf, sizeof(path_buf), "/proc/%d/status", cand_pid);
+            std::string c_tracer = limbus_dump_read_tracer_pid(path_buf);
+            snprintf(path_buf, sizeof(path_buf), "/proc/%d/cmdline", cand_pid);
+            std::string c_cmdline;
+            long cfd = limbus_signal_raw_syscall4(
+                    __NR_openat, AT_FDCWD, reinterpret_cast<long>(path_buf), O_RDONLY | O_CLOEXEC, 0);
+            if (cfd >= 0) {
+                char cbuf[256];
+                long cn = limbus_signal_raw_syscall4(
+                        __NR_read, cfd, reinterpret_cast<long>(cbuf), static_cast<long>(sizeof(cbuf) - 1), 0);
+                limbus_signal_raw_syscall4(__NR_close, cfd, 0, 0, 0);
+                if (cn > 0) {
+                    for (long ci = 0; ci < cn; ++ci) {
+                        if (cbuf[ci] == '\0') {
+                            cbuf[ci] = ' ';
+                        }
+                    }
+                    cbuf[cn] = '\0';
+                    c_cmdline.assign(cbuf);
+                }
+            }
+            char proc_line[768];
+            snprintf(proc_line, sizeof(proc_line),
+                     "  proc_pid=%d ppid=%d state=%c tracer=%s comm=%s wchan=%s cmdline=%s\n",
+                     cand_pid,
+                     c_ppid,
+                     c_state,
+                     c_tracer.c_str(),
+                     c_comm.empty() ? "<unknown>" : c_comm.c_str(),
+                     c_wchan.empty() ? "<none>" : c_wchan.c_str(),
+                     c_cmdline.empty() ? "<empty>" : c_cmdline.c_str());
+            report.append(proc_line);
+            ALOGE("LimbusThreadDump:%s", proc_line);
+            ++listed_count;
+        }
+        closedir(proc_dir);
+        char summary_line[160];
+        snprintf(summary_line, sizeof(summary_line),
+                 "  proc_scan_summary total_numeric=%d stat_ok=%d stat_fail=%d listed=%d\n",
+                 total_numeric, stat_ok, stat_fail, listed_count);
+        report.append(summary_line);
+        ALOGE("LimbusThreadDump:%s", summary_line);
+    }
+
+    {
+        char fake_proc_line[256];
+        if (limbus_format_fake_proc_stats(fake_proc_line, sizeof(fake_proc_line)) > 0) {
+            report.append(fake_proc_line);
+            ALOGE("LimbusThreadDump:%s", fake_proc_line);
+        }
+        char liblog_line[96];
+        snprintf(liblog_line, sizeof(liblog_line), "  liblog_proc_bypass=%d\n",
+                 limbus_liblog_proc_bypass_count());
+        report.append(liblog_line);
+        char all_summary[96];
+        snprintf(all_summary, sizeof(all_summary), "  all_threads_summary total=%d listed=%d\n",
+                 all_thread_count, all_thread_count < 256 ? all_thread_count : 256);
+        report.append(all_summary);
+        report.append(all_threads_report);
+    }
+
+    limbus_persist_thread_dump(report);
+    g_limbus_thread_dump_busy.clear(std::memory_order_release);
+    return sampled;
+#endif
 }

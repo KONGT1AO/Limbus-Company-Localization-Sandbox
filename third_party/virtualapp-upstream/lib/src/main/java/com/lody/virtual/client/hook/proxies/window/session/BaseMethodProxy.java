@@ -102,72 +102,15 @@ class Relayout extends BaseMethodProxy{
     }
     @Override
     public boolean beforeCall(Object who, Method method, Object... args) {
-        updateContent();
+        // 跳过上游残留的企业水印配置查询，仅保留 BaseMethodProxy 的包名与 FLAG_SECURE 修正。
         return super.beforeCall(who, method, args);
     }
 
     @SuppressLint("NewApi")
     @Override
     public Object call(Object who, Method method, Object... args) throws Throwable {
-
-        //args[0] IWindow  ViewRootImpl.W extends IWindow.stub
-        //args[2] WindowManager.LayoutParams attrs,
-
-        Class<?> IWindow = getPM().getClass().getClassLoader().loadClass(args[0].getClass().getName());
-        Class<?> IWindowPerant = IWindow.getSuperclass();
-        Field ViewRootImpl = null;
-        try {
-            if("android.view.ViewRootImpl$W".equals(IWindow.getName())){
-                ViewRootImpl = IWindow.getDeclaredField("mViewAncestor");
-            } else if(IWindowPerant!=null && "android.view.ViewRootImpl$W".equals(IWindowPerant.getName())){
-                ViewRootImpl = IWindowPerant.getDeclaredField("mViewAncestor");
-            }
-        } catch (NoSuchFieldException e) {
-            Log.w(TAG, "skip watermark relayout hook: ViewRootImpl$W.mViewAncestor missing", e);
-            return super.call(who, method, args);
-        }
-        if(ViewRootImpl==null){
-            Log.e("lxf","error ViewRootImpl is null!");
-            return super.call(who, method, args);
-        }
-        ViewRootImpl.setAccessible(true);
-        WeakReference VRI = (WeakReference)ViewRootImpl.get(args[0]);
-        @SuppressLint("PrivateApi")
-        Class ViewRootImplClass = Class.forName("android.view.ViewRootImpl");
-        Field mView = ViewRootImplClass.getDeclaredField("mView");
-        mView.setAccessible(true);
-        View omView = (View)mView.get(VRI.get());
-
-        // 先清除水印，防止页面不刷新导致的水印残留
-        if(omView!=null && omView.getClass().getName().equals("com.android.internal.policy.DecorView")){
-            Drawable drawable = new ColorDrawable(Color.BLACK);
-            drawable.setAlpha(0);
-            omView.setForeground(drawable);
-        }
-
-        if(VAppPermissionManager.get().getAppPermissionEnable(getAppPkg(),VAppPermissionManager.PROHIBIT_WATER_MARK)){
-            Log.e(TAG,"禁止启用水印");
-            return super.call(who, method, args);
-        }
-        if(omView!=null && omView.getClass().getName().equals("com.android.internal.policy.DecorView")){
-            //横竖屏切换时会出现未绘制
-            //omView.setForeground(null);
-
-            int screenWidth = omView.getMeasuredWidth();
-            int screenHeight = omView.getMeasuredHeight();
-            Log.e(TAG,"relayout "+screenWidth +":"+ screenHeight);
-
-            if (screenWidth == 0 || screenHeight == 0) {
-                return super.call(who, method, args);
-            }
-            //长宽比例适配，去除小窗口水印绘制
-            Bitmap srcBitmap = Bitmap.createBitmap(screenWidth, screenHeight, Bitmap.Config.ARGB_8888);
-            Canvas canvas = new Canvas(srcBitmap);
-            drawWaterMark(canvas,1080,2244);
-//          Bitmap mDestBitmap = drawDestBitmap(mBackgroundBitmap,top,screenWidth,screenHeight);
-            omView.setForeground(new BitmapDrawable(srcBitmap));
-        }
-
+        // 禁用上游残留的全屏水印 Bitmap 绘制，避免 Android 15 每次 relayout 分配巨型 ARGB_8888
+        // 图层并强改游戏 DecorView.foreground，引发渲染抖动或 Surface 异常。
         return super.call(who, method, args);
     }
 

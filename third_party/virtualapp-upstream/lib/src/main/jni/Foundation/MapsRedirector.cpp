@@ -12,6 +12,38 @@
 #include "Log.h"
 #include "SandboxFs.h"
 
+// 2026-12-01 (build 290): this file runs inside open()/openat()/__open_2() hooks. On Android 16
+// liblog's readRatelimitFromConfig() opens files while ART's LogdLoggerLocked std::mutex is held,
+// so any __android_log_print() from here re-enters that non-recursive mutex and self-deadlocks
+// (microG :p1/:p2 ANR -> Google login black screen). Never log from this path; only bump counters
+// that limbus_format_fake_proc_stats() reports during an explicit diagnostics dump.
+static volatile int g_fake_proc_maps_count = 0;
+static volatile int g_fake_proc_cmdline_count = 0;
+static volatile int g_fake_proc_comm_count = 0;
+static volatile int g_fake_proc_status_count = 0;
+static volatile int g_fake_proc_modules_count = 0;
+static volatile int g_fake_proc_trampoline_removed = 0;
+static volatile int g_fake_proc_host_map_removed = 0;
+static volatile int g_fake_proc_tmp_fail = 0;
+static volatile int g_fake_proc_oversized_line = 0;
+
+static inline void fake_proc_stat_inc(volatile int *counter) {
+    __sync_fetch_and_add(counter, 1);
+}
+
+int limbus_format_fake_proc_stats(char *buffer, size_t size) {
+    if (buffer == NULL || size == 0) {
+        return 0;
+    }
+    return snprintf(buffer, size,
+                    "  fake_proc_stats maps=%d cmdline=%d comm=%d status=%d modules=%d "
+                    "trampoline_removed=%d host_map_removed=%d tmp_fail=%d oversized_line=%d\n",
+                    g_fake_proc_maps_count, g_fake_proc_cmdline_count, g_fake_proc_comm_count,
+                    g_fake_proc_status_count, g_fake_proc_modules_count,
+                    g_fake_proc_trampoline_removed, g_fake_proc_host_map_removed,
+                    g_fake_proc_tmp_fail, g_fake_proc_oversized_line);
+}
+
 static int create_temp_file() {
     char pattern[PATH_MAX] = {0};
     char *cache_dir = getenv("V_NATIVE_PATH");
@@ -28,7 +60,7 @@ static int create_temp_file() {
     fd = static_cast<int>(syscall(__NR_openat, AT_FDCWD, pattern,
                                   O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0600));
     if (fd == -1) {
-        ALOGE("fake_maps: cannot create tmp file, errno = %d", errno);
+        fake_proc_stat_inc(&g_fake_proc_tmp_fail);
         return -1;
     }
     unlink(pattern);
@@ -275,27 +307,6 @@ static bool is_proc_modules_file(const char *relative) {
     return strcmp(relative, "modules") == 0;
 }
 
-static bool should_log_fake_proc(const char *pathname) {
-    static int cmdline_logs = 0;
-    static int comm_logs = 0;
-    static int status_logs = 0;
-    static int other_logs = 0;
-    const char *relative = NULL;
-    if (!is_proc_path(pathname, &relative)) {
-        return other_logs++ < 8;
-    }
-    if (is_proc_cmdline_file(relative)) {
-        return cmdline_logs++ < 4;
-    }
-    if (is_proc_comm_file(relative)) {
-        return comm_logs++ < 4;
-    }
-    if (is_proc_status_file(relative)) {
-        return status_logs++ < 4;
-    }
-    return other_logs++ < 8;
-}
-
 static void redirect_proc_maps_internal(const int fd, const int fake_fd) {
     char line[PATH_MAX];
     char *p = line, *e;
@@ -309,10 +320,7 @@ static void redirect_proc_maps_internal(const int fd, const int fake_fd) {
             e[0] = '\0';
 
             if (is_limbus_anonymous_exec_trampoline(p)) {
-                static int trampoline_logs = 0;
-                if (trampoline_logs++ < 8) {
-                    ALOGE("fake_maps: remove anonymous executable trampoline: %s", p);
-                }
+                fake_proc_stat_inc(&g_fake_proc_trampoline_removed);
                 p = e + 1;
                 continue;
             }
@@ -328,10 +336,7 @@ static void redirect_proc_maps_internal(const int fd, const int fake_fd) {
                 char visible_temp[PATH_MAX];
                 const char *visible_path = rewrite_limbus_map_path(real_path, visible_temp, sizeof(visible_temp));
                 if (visible_path != NULL && match_host_pkg(visible_path)) {
-                    static int removed_logs = 0;
-                    if (removed_logs++ < 24) {
-                        ALOGE("remove map item: %s", p);
-                    }
+                    fake_proc_stat_inc(&g_fake_proc_host_map_removed);
                     visible_path = NULL;
                 }
 
@@ -348,7 +353,7 @@ static void redirect_proc_maps_internal(const int fd, const int fake_fd) {
             p = e + 1;
         }
         if (p == line) { // !any_entry
-            ALOGE("fake_maps: cannot process line larger than %u bytes!", PATH_MAX);
+            fake_proc_stat_inc(&g_fake_proc_oversized_line);
             goto __break;
         } //if
 
@@ -372,12 +377,7 @@ int redirect_proc_maps(const char *const pathname, const int flags, const int mo
     if (!is_proc_path(pathname, &relative) || !is_proc_maps_file(relative)) {
         return 0;
     }
-    static volatile int maps_redirect_count = 0;
-    int redirect_index = __sync_fetch_and_add(&maps_redirect_count, 1) + 1;
-    bool should_log = redirect_index <= 8 || (redirect_index % 200) == 0;
-    if (should_log) {
-        ALOGE("start redirect: %s (count=%d)", pathname, redirect_index);
-    }
+    fake_proc_stat_inc(&g_fake_proc_maps_count);
 
     int fd = syscall(__NR_openat, AT_FDCWD, pathname, flags, mode);
     if (fd == -1) {
@@ -387,7 +387,7 @@ int redirect_proc_maps(const char *const pathname, const int flags, const int mo
 
     int fake_fd = create_temp_file();
     if (fake_fd == -1) {
-        ALOGE("fake_maps: create_temp_file failed, errno = %d", errno);
+        syscall(__NR_close, fd);
         errno = EACCES;
         return -1;
     }
@@ -396,24 +396,17 @@ int redirect_proc_maps(const char *const pathname, const int flags, const int mo
     lseek(fake_fd, 0, SEEK_SET);
     syscall(__NR_close, fd);
 
-    if (should_log) {
-        ALOGI("fake_maps: faked %s -> fd %d (count=%d)", pathname, fake_fd, redirect_index);
-    }
     return fake_fd;
 }
 
 static int fake_proc_small_file(const char *pathname, const char *content, size_t content_len) {
     int fake_fd = create_temp_file();
     if (fake_fd == -1) {
-        ALOGE("fake_proc: create_temp_file failed for %s, errno = %d", pathname, errno);
         errno = EACCES;
         return -1;
     }
     write(fake_fd, content, content_len);
     lseek(fake_fd, 0, SEEK_SET);
-    if (should_log_fake_proc(pathname)) {
-        ALOGI("fake_proc: faked %s -> fd %d", pathname, fake_fd);
-    }
     return fake_fd;
 }
 
@@ -451,9 +444,6 @@ static int redirect_proc_status(const char *pathname, const int flags, const int
     }
     syscall(__NR_close, fd);
     lseek(fake_fd, 0, SEEK_SET);
-    if (should_log_fake_proc(pathname)) {
-        ALOGI("fake_proc: faked %s -> fd %d", pathname, fake_fd);
-    }
     return fake_fd;
 }
 
@@ -467,17 +457,21 @@ int redirect_proc_file(const char *const pathname, const int flags, const int mo
     }
     if (is_proc_cmdline_file(relative)) {
         static const char cmdline[] = "com.ProjectMoon.LimbusCompany";
+        fake_proc_stat_inc(&g_fake_proc_cmdline_count);
         return fake_proc_small_file(pathname, cmdline, sizeof(cmdline));
     }
     if (is_proc_comm_file(relative)) {
         static const char comm[] = "LimbusCompany\n";
+        fake_proc_stat_inc(&g_fake_proc_comm_count);
         return fake_proc_small_file(pathname, comm, sizeof(comm) - 1);
     }
     if (is_proc_status_file(relative)) {
+        fake_proc_stat_inc(&g_fake_proc_status_count);
         return redirect_proc_status(pathname, flags, mode);
     }
     if (is_proc_modules_file(relative)) {
         static const char empty_modules[] = "";
+        fake_proc_stat_inc(&g_fake_proc_modules_count);
         return fake_proc_small_file(pathname, empty_modules, 0);
     }
     return 0;

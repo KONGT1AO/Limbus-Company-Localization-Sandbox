@@ -16,6 +16,12 @@ public final class ProviderAcquirePolicy {
     public static final long PROCESS_INIT_TIMEOUT_MS = 15_000L;
     /** 主线程本地补装单个 Provider 的等待超时上限（毫秒）。 */
     public static final long LOCAL_PROVIDER_INSTALL_TIMEOUT_MS = 5_000L;
+    /** 跨进程获取虚拟 Provider 的总超时上限（毫秒），严格低于 5000ms 输入事件 ANR 阈值。 */
+    public static final long CROSS_PROCESS_PROVIDER_ACQUIRE_TIMEOUT_MS = 2_000L;
+    /** 经由宿主 ShadowContentProvider 直连目标进程获取 Provider 的超时上限（毫秒）。 */
+    public static final long SHADOW_DIRECT_ACQUIRE_TIMEOUT_MS = 1_500L;
+    /** 服务端（:x）转发 acquireProviderClient 到目标虚拟进程的超时上限（毫秒）。 */
+    public static final long SERVER_PROVIDER_ACQUIRE_TIMEOUT_MS = 1_500L;
 
     private static final int FAST_SCAN_ITERATIONS = 10;
     private static final long FAST_SCAN_INTERVAL_MS = 25L;
@@ -76,6 +82,14 @@ public final class ProviderAcquirePolicy {
         return completedScans < FAST_SCAN_ITERATIONS
                 ? FAST_SCAN_INTERVAL_MS
                 : SLOW_SCAN_INTERVAL_MS;
+    }
+
+    /**
+     * 计算距离截止时刻还剩余的等待预算（毫秒），保证不返回负数。
+     */
+    public static long computeRemainingBudgetMs(long deadlineMs, long nowMs) {
+        long remaining = deadlineMs - nowMs;
+        return remaining > 0L ? remaining : 0L;
     }
 
     private static boolean isEmpty(String value) {

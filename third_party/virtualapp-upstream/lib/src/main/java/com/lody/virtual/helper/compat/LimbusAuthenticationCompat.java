@@ -312,17 +312,46 @@ public final class LimbusAuthenticationCompat {
         if (!isFirebaseAuthHost) {
             return false;
         }
-        return "/__/auth/handler".equals(path) || "/__/auth/action".equals(path);
+        if (path == null || path.contains("..")) {
+            return false;
+        }
+        return "/__/auth/handler".equals(path)
+                || "/__/auth/handler/".equals(path)
+                || "/__/auth/action".equals(path)
+                || "/__/auth/action/".equals(path)
+                || path.startsWith("/__/auth/");
     }
 
     /**
-     * 判断调用栈类名是否属于 Firebase Auth 内置网页授权入口页面。
+     * 判断 Intent 是否属于 Firebase Auth 认证页发起的浏览器存在性探测。
      *
-     * <p>Firebase Auth SDK 的 {@code GenericIdpActivity} 会先用不带 URI 的 {@code new Intent(ACTION_VIEW)}
+     * <p>覆盖无 URI 的 {@code new Intent(ACTION_VIEW)} 以及携带 {@code http}/{@code https}
+     * scheme 的通用浏览器探针，调用侧需同时确认调用栈位于 Firebase Auth 认证页内。</p>
+     */
+    public static boolean isFirebaseAuthBrowserProbeUrl(String action, String scheme) {
+        if (!"android.intent.action.VIEW".equals(action)) {
+            return false;
+        }
+        if (scheme == null || scheme.isEmpty()) {
+            return true;
+        }
+        return "https".equalsIgnoreCase(scheme) || "http".equalsIgnoreCase(scheme);
+    }
+
+    /**
+     * 判断调用栈类名是否属于 Firebase Auth 内置网页授权入口页面（含其匿名内部类）。
+     *
+     * <p>Firebase Auth SDK 的 {@code GenericIdpActivity} 会先用 {@code ACTION_VIEW}
      * 探测设备是否存在浏览器；仅在调用栈确认为这两个认证页面时放行该探针，不向 AppSealing 暴露宿主包。</p>
      */
     public static boolean isFirebaseAuthActivityClassName(String className) {
-        return GENERIC_IDP_ACTIVITY.equals(className) || RECAPTCHA_ACTIVITY.equals(className);
+        if (className == null || className.isEmpty()) {
+            return false;
+        }
+        return GENERIC_IDP_ACTIVITY.equals(className)
+                || className.startsWith(GENERIC_IDP_ACTIVITY + "$")
+                || RECAPTCHA_ACTIVITY.equals(className)
+                || className.startsWith(RECAPTCHA_ACTIVITY + "$");
     }
 
     /**

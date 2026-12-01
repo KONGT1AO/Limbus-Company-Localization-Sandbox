@@ -4,6 +4,7 @@ import android.annotation.SuppressLint;
 import android.annotation.TargetApi;
 import android.content.ComponentName;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.IntentSender;
 import android.content.pm.ActivityInfo;
 import android.content.pm.ApplicationInfo;
@@ -40,6 +41,7 @@ import com.lody.virtual.client.ipc.VPackageManager;
 import com.lody.virtual.helper.compat.LimbusAuthenticationCompat;
 import com.lody.virtual.helper.compat.ParceledListSliceCompat;
 import com.lody.virtual.helper.utils.ArrayUtils;
+import com.lody.virtual.helper.utils.ContainerDiagnosticLog;
 import com.lody.virtual.helper.utils.FileUtils;
 import com.lody.virtual.helper.utils.VLog;
 import com.lody.virtual.os.VBinder;
@@ -97,6 +99,138 @@ class MethodProxies {
 
     private static boolean shouldIsolateHostPackagesForLimbus() {
         return LIMBUS_PACKAGE.equals(MethodProxy.getAppPkg());
+    }
+
+    private static final String LIMBUS_OAUTH_BROWSER_CLASS =
+            "com.lody.virtual.client.stub.LimbusOAuthBrowserActivity";
+
+    private static boolean isTrustedFirebaseAuthBrowserIntentForPm(Intent intent) {
+        if (intent == null) {
+            return false;
+        }
+        String pkg = intent.getPackage();
+        if (pkg != null && VirtualCore.get().isAppInstalled(pkg)) {
+            return false;
+        }
+        ComponentName cmp = intent.getComponent();
+        if (cmp != null && VirtualCore.get().isAppInstalled(cmp.getPackageName())) {
+            return false;
+        }
+        Uri data = intent.getData();
+        if (data == null) {
+            return false;
+        }
+        return LimbusAuthenticationCompat.isTrustedFirebaseAuthBrowserUrl(
+                intent.getAction(),
+                data.getScheme(),
+                data.getHost(),
+                data.getPath());
+    }
+
+    private static boolean isFirebaseAuthBrowserProbeIntentForPm(Intent intent) {
+        if (intent == null
+                || intent.getType() != null
+                || intent.getComponent() != null) {
+            return false;
+        }
+        String pkg = intent.getPackage();
+        if (pkg != null && VirtualCore.get().isAppInstalled(pkg)) {
+            return false;
+        }
+        Uri data = intent.getData();
+        String scheme = data == null ? null : data.getScheme();
+        if (!LimbusAuthenticationCompat.isFirebaseAuthBrowserProbeUrl(intent.getAction(), scheme)) {
+            return false;
+        }
+        for (StackTraceElement element : Thread.currentThread().getStackTrace()) {
+            if (LimbusAuthenticationCompat.isFirebaseAuthActivityClassName(element.getClassName())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 为 Firebase Auth 浏览器探测构造指向宿主内置 {@code LimbusOAuthBrowserActivity} 的兜底 ResolveInfo，
+     * 防止在未设默认浏览器或 Android 11+ 包可见性受限的设备上因返回空结果导致授权网页无法拉起。
+     */
+    private static ResolveInfo buildBuiltinOAuthBrowserResolveInfo() {
+        try {
+            String hostPkg = MethodProxy.getHostPkg();
+            ComponentName cmp = new ComponentName(hostPkg, LIMBUS_OAUTH_BROWSER_CLASS);
+            ActivityInfo activityInfo = VirtualCore.get().getUnHookPackageManager().getActivityInfo(cmp, 0);
+            if (activityInfo == null) {
+                return null;
+            }
+            ResolveInfo fallback = new ResolveInfo();
+            fallback.activityInfo = activityInfo;
+            fallback.isDefault = true;
+            fallback.match = IntentFilter.MATCH_CATEGORY_SCHEME;
+            fallback.priority = 0;
+            fallback.preferredOrder = 0;
+            return fallback;
+        } catch (Throwable error) {
+            ContainerDiagnosticLog.warn(
+                    "LimbusVA",
+                    "Failed to build builtin OAuth browser ResolveInfo",
+                    error
+            );
+            return null;
+        }
+    }
+
+    /**
+     * 为 Limbus 的 Firebase Auth 浏览器查询解析可用浏览器列表：优先宿主机可见外部浏览器，
+     * 若宿主机未返回任何浏览器则回退到宿主内置 {@code LimbusOAuthBrowserActivity}。
+     */
+    private static List<ResolveInfo> resolveFirebaseAuthBrowserListForLimbus(Intent intent, boolean isProbe) {
+        List<ResolveInfo> result = new ArrayList<>();
+        try {
+            Intent queryIntent = (isProbe && intent.getData() == null)
+                    ? new Intent(
+                            Intent.ACTION_VIEW,
+                            Uri.parse("https://limbus-company-33638194.firebaseapp.com/__/auth/handler"))
+                    : new Intent(intent);
+            if (isProbe) {
+                queryIntent.setComponent(null);
+            }
+            List<ResolveInfo> hostList = VirtualCore.get().getUnHookPackageManager()
+                    .queryIntentActivities(queryIntent, PackageManager.MATCH_DEFAULT_ONLY);
+            if (hostList != null) {
+                for (ResolveInfo info : hostList) {
+                    if (info != null && info.activityInfo != null
+                            && !shouldHidePackageFromCurrentApp(info.activityInfo.packageName)) {
+                        ComponentFixer.fixOutsideComponentInfo(info.activityInfo);
+                        result.add(info);
+                    }
+                }
+            }
+        } catch (Throwable error) {
+            ContainerDiagnosticLog.warn(
+                    "LimbusVA",
+                    "Query host browsers for Firebase Auth failed probe=" + isProbe,
+                    error
+            );
+        }
+        if (result.isEmpty()) {
+            ResolveInfo builtin = buildBuiltinOAuthBrowserResolveInfo();
+            if (builtin != null) {
+                result.add(builtin);
+                ContainerDiagnosticLog.info(
+                        "LimbusVA",
+                        "QueryIntentActivities fallback to builtin OAuth browser probe=" + isProbe
+                                + " action=" + intent.getAction()
+                );
+            }
+        } else {
+            ContainerDiagnosticLog.info(
+                    "LimbusVA",
+                    "QueryIntentActivities resolved host browsers count=" + result.size()
+                            + " firstPkg=" + result.get(0).activityInfo.packageName
+                            + " probe=" + isProbe
+            );
+        }
+        return result;
     }
 
     private static PackageInfo getHostPackageInfoForLimbus(Object who, Method method, Object[] args, String packageName, int flags) throws Throwable {
@@ -814,6 +948,13 @@ class MethodProxies {
             }
 
             if (shouldIsolateHostPackagesForLimbus()) {
+                if (appResult.isEmpty() && intent != null) {
+                    boolean trustedAuth = isTrustedFirebaseAuthBrowserIntentForPm(intent);
+                    boolean authProbe = !trustedAuth && isFirebaseAuthBrowserProbeIntentForPm(intent);
+                    if (trustedAuth || authProbe) {
+                        appResult.addAll(resolveFirebaseAuthBrowserListForLimbus(intent, authProbe));
+                    }
+                }
                 if (slice) {
                     return ParceledListSliceCompat.create(appResult);
                 }
@@ -1393,30 +1534,42 @@ class MethodProxies {
             ResolveInfo resolveInfo = VPackageManager.get().resolveIntent(intent, resolvedType, flags, userId);
             if (resolveInfo == null) {
                 if (shouldIsolateHostPackagesForLimbus()) {
-                    if (isTrustedFirebaseAuthBrowserIntent(intent)) {
-                        ResolveInfo info = (ResolveInfo) method.invoke(who, args);
-                        if (info != null && info.activityInfo != null
-                                && !shouldHidePackageFromCurrentApp(info.activityInfo.packageName)) {
-                            ComponentFixer.fixOutsideComponentInfo(info.activityInfo);
-                            Log.i("LimbusVA", "Resolved host browser for Limbus Firebase Auth pkg="
-                                    + info.activityInfo.packageName);
-                            return info;
+                    boolean trustedAuth = isTrustedFirebaseAuthBrowserIntentForPm(intent);
+                    boolean authProbe = !trustedAuth && isFirebaseAuthBrowserProbeIntentForPm(intent);
+                    if (trustedAuth || authProbe) {
+                        ResolveInfo info = null;
+                        try {
+                            info = (ResolveInfo) method.invoke(who, args);
+                        } catch (Throwable ignored) {
                         }
-                    } else if (isFirebaseAuthBrowserProbeIntent(intent)) {
-                        ResolveInfo info = (ResolveInfo) method.invoke(who, args);
                         if (info == null || info.activityInfo == null
                                 || shouldHidePackageFromCurrentApp(info.activityInfo.packageName)) {
                             Intent httpsProbe = new Intent(
                                     Intent.ACTION_VIEW,
                                     Uri.parse("https://limbus-company-33638194.firebaseapp.com/__/auth/handler"));
-                            info = VirtualCore.get().getUnHookPackageManager().resolveActivity(httpsProbe, 0);
+                            try {
+                                info = VirtualCore.get().getUnHookPackageManager().resolveActivity(httpsProbe, 0);
+                            } catch (Throwable ignored) {
+                            }
                         }
                         if (info != null && info.activityInfo != null
                                 && !shouldHidePackageFromCurrentApp(info.activityInfo.packageName)) {
                             ComponentFixer.fixOutsideComponentInfo(info.activityInfo);
-                            Log.i("LimbusVA", "Resolved host browser probe for Limbus Firebase Auth pkg="
-                                    + info.activityInfo.packageName);
+                            ContainerDiagnosticLog.info(
+                                    "LimbusVA",
+                                    "ResolveIntent host browser for Firebase Auth pkg="
+                                            + info.activityInfo.packageName + " probe=" + authProbe
+                            );
                             return info;
+                        }
+                        ResolveInfo builtin = buildBuiltinOAuthBrowserResolveInfo();
+                        if (builtin != null) {
+                            ContainerDiagnosticLog.info(
+                                    "LimbusVA",
+                                    "ResolveIntent fallback to builtin OAuth browser probe=" + authProbe
+                                            + " action=" + (intent == null ? null : intent.getAction())
+                            );
+                            return builtin;
                         }
                     }
                     return null;
@@ -1428,38 +1581,6 @@ class MethodProxies {
                 }
             }
             return resolveInfo;
-        }
-
-        private static boolean isTrustedFirebaseAuthBrowserIntent(Intent intent) {
-            if (intent == null || intent.getComponent() != null || intent.getPackage() != null) {
-                return false;
-            }
-            Uri data = intent.getData();
-            if (data == null) {
-                return false;
-            }
-            return LimbusAuthenticationCompat.isTrustedFirebaseAuthBrowserUrl(
-                    intent.getAction(),
-                    data.getScheme(),
-                    data.getHost(),
-                    data.getPath());
-        }
-
-        private static boolean isFirebaseAuthBrowserProbeIntent(Intent intent) {
-            if (intent == null
-                    || !Intent.ACTION_VIEW.equals(intent.getAction())
-                    || intent.getData() != null
-                    || intent.getType() != null
-                    || intent.getComponent() != null
-                    || intent.getPackage() != null) {
-                return false;
-            }
-            for (StackTraceElement element : Thread.currentThread().getStackTrace()) {
-                if (LimbusAuthenticationCompat.isFirebaseAuthActivityClassName(element.getClassName())) {
-                    return true;
-                }
-            }
-            return false;
         }
     }
 

@@ -9,14 +9,18 @@ import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.pm.ShortcutManager
 import android.os.Build
+import android.os.FileObserver
 import android.os.Process
 import android.webkit.WebView
+import com.lody.virtual.client.NativeEngine
+import com.lody.virtual.client.VClient
 import com.lody.virtual.client.core.SettingConfig
 import com.lody.virtual.client.core.VirtualCore
 import com.lody.virtual.client.stub.HiddenForeNotification
 import com.lody.virtual.helper.compat.LimbusAuthenticationCompat
 import com.lody.virtual.helper.compat.NotificationChannelCompat
 import java.io.File
+import java.util.concurrent.Executors
 
 /**
  * 初始化汉化器宿主进程及 VirtualApp 容器运行时。
@@ -105,6 +109,76 @@ class LimbusZhCNApplication : Application() {
             PersistentDiagnosticLog.info(TAG, "VirtualCore.initialize success pid=${Process.myPid()}")
         }.onFailure { error ->
             PersistentDiagnosticLog.error(TAG, "VirtualApp initialize failed", error)
+        }
+        registerVirtualProcessThreadDumpObserver()
+    }
+
+    /**
+     * 在虚拟应用子进程（:p*）通过内核 FileObserver 监听诊断触发文件。
+     *
+     * 相比系统广播，FileObserver 不经过 VirtualApp 的 AMS/广播改写，且运行在独立后台线程，
+     * 即使游戏主线程或 UnityMain 发生卡死也能立刻抓取原生调用栈。
+     */
+    private fun registerVirtualProcessThreadDumpObserver() {
+        val processName = getProcessNameForLog()
+        if (!processName.contains(":p")) {
+            return
+        }
+        runCatching {
+            val diagDir = File(noBackupFilesDir, "diagnostics").apply { mkdirs() }
+            val mask = FileObserver.CLOSE_WRITE or FileObserver.MOVED_TO
+            val observer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                object : FileObserver(diagDir, mask) {
+                    override fun onEvent(event: Int, path: String?) {
+                        if (path == THREAD_DUMP_TRIGGER_FILE_NAME) {
+                            triggerLimbusThreadDumpAsync("diagnostics-export")
+                        }
+                    }
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                object : FileObserver(diagDir.absolutePath, mask) {
+                    override fun onEvent(event: Int, path: String?) {
+                        if (path == THREAD_DUMP_TRIGGER_FILE_NAME) {
+                            triggerLimbusThreadDumpAsync("diagnostics-export")
+                        }
+                    }
+                }
+            }
+            observer.startWatching()
+            activeThreadDumpObserver = observer
+            PersistentDiagnosticLog.info(
+                TAG,
+                "Registered thread dump FileObserver dir=${diagDir.absolutePath} process=$processName"
+            )
+        }.onFailure { error ->
+            PersistentDiagnosticLog.warn(
+                TAG,
+                "Unable to register thread dump FileObserver process=$processName",
+                error
+            )
+        }
+    }
+
+    private fun triggerLimbusThreadDumpAsync(reason: String) {
+        threadDumpExecutor.execute {
+            runCatching {
+                val client = VClient.get()
+                if (client.isAppRunning && LIMBUS_PACKAGE_NAME == client.currentPackage) {
+                    val sampled = NativeEngine.dumpLimbusThreadBacktraces(reason)
+                    com.lody.virtual.client.hook.delegate.AppInstrumentation.dumpLimbusJavaThreadStacks(reason)
+                    PersistentDiagnosticLog.info(
+                        TAG,
+                        "Dumped Limbus native thread backtraces reason=$reason sampled=$sampled pid=${Process.myPid()}"
+                    )
+                }
+            }.onFailure { error ->
+                PersistentDiagnosticLog.warn(
+                    TAG,
+                    "Unable to dump Limbus native thread backtraces reason=$reason",
+                    error
+                )
+            }
         }
     }
 
@@ -227,6 +301,14 @@ class LimbusZhCNApplication : Application() {
         }
 
         /** 若容器前台通知当前正在展示，则立刻以新选中角色图标刷新，避免空闲时误弹通知。 */
+        const val THREAD_DUMP_TRIGGER_FILE_NAME = ".limbus_thread_dump_trigger"
+        private const val LIMBUS_PACKAGE_NAME = "com.ProjectMoon.LimbusCompany"
+        @Volatile
+        private var activeThreadDumpObserver: FileObserver? = null
+        private val threadDumpExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "LimbusThreadDump").apply { isDaemon = true }
+        }
+
         fun refreshForegroundNotificationIfActive(
             context: Context,
             preset: AppIconPreset = AppIconManager.currentPreset(context)

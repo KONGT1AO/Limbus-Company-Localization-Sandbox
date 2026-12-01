@@ -8,11 +8,13 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.ProviderInfo;
 import android.content.pm.ResolveInfo;
 import android.content.pm.ServiceInfo;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.IInterface;
 import android.os.Process;
 import android.os.RemoteException;
+import android.os.SystemClock;
 import androidx.annotation.IntDef;
 import android.text.TextUtils;
 
@@ -20,8 +22,12 @@ import com.lody.virtual.client.VClient;
 import com.lody.virtual.client.core.VirtualCore;
 import com.lody.virtual.client.env.VirtualRuntime;
 import com.lody.virtual.client.hook.secondary.VAContentProviderProxy;
+import com.lody.virtual.client.stub.ShadowContentProvider;
 import com.lody.virtual.helper.compat.ActivityManagerCompat;
+import com.lody.virtual.helper.compat.BundleCompat;
+import com.lody.virtual.helper.compat.ProviderAcquirePolicy;
 import com.lody.virtual.helper.utils.ComponentUtils;
+import com.lody.virtual.helper.utils.ContainerDiagnosticLog;
 import com.lody.virtual.helper.utils.IInterfaceUtils;
 import com.lody.virtual.helper.utils.VLog;
 import com.lody.virtual.os.VUserHandle;
@@ -39,8 +45,19 @@ import com.lody.virtual.server.interfaces.IActivityManager;
 
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import mirror.android.app.ActivityThread;
 import mirror.android.content.ContentProviderNative;
@@ -71,6 +88,25 @@ public class VActivityManager {
     }
 
     private static final VActivityManager sAM = new VActivityManager();
+    private static final AtomicInteger sProviderAcquireThreadSeq = new AtomicInteger(1);
+    private static final ExecutorService sProviderAcquireExecutor = new ThreadPoolExecutor(
+            0,
+            8,
+            30L,
+            TimeUnit.SECONDS,
+            new SynchronousQueue<Runnable>(),
+            new ThreadFactory() {
+                @Override
+                public Thread newThread(Runnable runnable) {
+                    Thread thread = new Thread(
+                            runnable,
+                            "va-provider-acquire-" + sProviderAcquireThreadSeq.getAndIncrement()
+                    );
+                    thread.setDaemon(true);
+                    return thread;
+                }
+            }
+    );
     private IActivityManager mService;
 
     public IActivityManager getService() {
@@ -335,19 +371,319 @@ public class VActivityManager {
     }
 
     public IInterface acquireProviderClient(int userId, ProviderInfo info) throws RemoteException {
-        return acquireProviderClient(userId, info, 0,0, null);
+        return acquireProviderClient(userId, info, 0, 0, null);
     }
 
     public IInterface acquireProviderClient(int userId, ProviderInfo info, int uid, int pid, String pkg) throws RemoteException {
-        IBinder binder = getService().acquireProviderClient(userId, info);
-        if (binder != null) {
-            IInterface contentProvider = ContentProviderNative.asInterface.call(binder);
-            if (uid == 0 || pid == 0 || TextUtils.isEmpty(pkg)) {
-                return contentProvider;
-            }
-            return VAContentProviderProxy.wrapper(contentProvider, uid, pid, pkg);
+        return acquireProviderClient(userId, info, uid, pid, pkg, null, null);
+    }
+
+    /**
+     * 跨进程获取虚拟 Provider 客户端，并施加严格的有界超时保护，防止持全局锁线程（如 GMS GoogleApiHandler）
+     * 在目标进程进入厂商后台冻结态时无限期阻塞并拖死主线程触发 ANR。
+     *
+     * <p>若调用方已从系统 AMS 获得目标进程对应的宿主 {@code ShadowContentProvider}，则优先通过该宿主通道
+     * 直连目标进程取回 Provider Binder，绕开 {@code :x} 二次同步转发并复用系统 AMS 的连接唤醒机制；
+     * 仅在直连未执行或快速失败且仍有剩余时间预算时才回退至 {@code :x}。</p>
+     */
+    public IInterface acquireProviderClient(
+            final int userId,
+            final ProviderInfo info,
+            int uid,
+            int pid,
+            String pkg,
+            final IInterface shadowProvider,
+            final String stubAuthority
+    ) throws RemoteException {
+        if (info == null) {
+            return null;
         }
-        return null;
+        final long startMs = SystemClock.uptimeMillis();
+        final long deadlineMs = startMs + ProviderAcquirePolicy.CROSS_PROCESS_PROVIDER_ACQUIRE_TIMEOUT_MS;
+        IBinder binder = null;
+        boolean directTimedOut = false;
+
+        if (shadowProvider != null && !TextUtils.isEmpty(stubAuthority)) {
+            long directBudgetMs = Math.min(
+                    ProviderAcquirePolicy.SHADOW_DIRECT_ACQUIRE_TIMEOUT_MS,
+                    ProviderAcquirePolicy.computeRemainingBudgetMs(deadlineMs, SystemClock.uptimeMillis())
+            );
+            if (directBudgetMs > 0L) {
+                DirectAcquireResult directResult = acquireProviderDirectWithTimeout(
+                        shadowProvider,
+                        stubAuthority,
+                        info,
+                        directBudgetMs
+                );
+                long directElapsedMs = SystemClock.uptimeMillis() - startMs;
+                if (directResult.binder != null) {
+                    ContainerDiagnosticLog.info(
+                            "LimbusVA",
+                            "acquireProviderClient direct hit authority=" + info.authority
+                                    + " targetProcess=" + info.processName
+                                    + " targetPid=" + directResult.targetPid
+                                    + " stub=" + stubAuthority
+                                    + " elapsedMs=" + directElapsedMs
+                    );
+                    return wrapProviderClient(directResult.binder, uid, pid, pkg);
+                }
+                directTimedOut = directResult.timedOut;
+                if (directTimedOut) {
+                    ContainerDiagnosticLog.warn(
+                            "LimbusVA",
+                            "acquireProviderClient direct ShadowContentProvider timed out authority=" + info.authority
+                                    + " targetProcess=" + info.processName
+                                    + " stub=" + stubAuthority
+                                    + " elapsedMs=" + directElapsedMs
+                    );
+                    return null;
+                }
+                ContainerDiagnosticLog.warn(
+                        "LimbusVA",
+                        "acquireProviderClient direct miss fallback=:x authority=" + info.authority
+                                + " targetProcess=" + info.processName
+                                + " targetPid=" + directResult.targetPid
+                                + " stub=" + stubAuthority
+                                + " elapsedMs=" + directElapsedMs
+                                + " reason=" + directResult.reason
+                );
+            }
+        }
+
+        long fallbackBudgetMs = ProviderAcquirePolicy.computeRemainingBudgetMs(deadlineMs, SystemClock.uptimeMillis());
+        if (fallbackBudgetMs <= 0L) {
+            ContainerDiagnosticLog.warn(
+                    "LimbusVA",
+                    "acquireProviderClient budget exhausted before :x fallback authority=" + info.authority
+                            + " targetProcess=" + info.processName
+                            + " elapsedMs=" + (SystemClock.uptimeMillis() - startMs)
+            );
+            return null;
+        }
+
+        Future<IBinder> future = null;
+        try {
+            future = sProviderAcquireExecutor.submit(new Callable<IBinder>() {
+                @Override
+                public IBinder call() throws Exception {
+                    return getService().acquireProviderClient(userId, info);
+                }
+            });
+            binder = future.get(fallbackBudgetMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException timeout) {
+            if (future != null) {
+                future.cancel(true);
+            }
+            ContainerDiagnosticLog.warn(
+                    "LimbusVA",
+                    "acquireProviderClient :x fallback timed out authority=" + info.authority
+                            + " targetProcess=" + info.processName
+                            + " budgetMs=" + fallbackBudgetMs
+                            + " elapsedMs=" + (SystemClock.uptimeMillis() - startMs)
+            );
+            return null;
+        } catch (InterruptedException interrupted) {
+            if (future != null) {
+                future.cancel(true);
+            }
+            Thread.currentThread().interrupt();
+            ContainerDiagnosticLog.warn(
+                    "LimbusVA",
+                    "acquireProviderClient :x fallback interrupted authority=" + info.authority
+                            + " targetProcess=" + info.processName
+                            + " elapsedMs=" + (SystemClock.uptimeMillis() - startMs)
+            );
+            return null;
+        } catch (ExecutionException execution) {
+            Throwable cause = execution.getCause();
+            ContainerDiagnosticLog.warn(
+                    "LimbusVA",
+                    "acquireProviderClient :x fallback failed authority=" + info.authority
+                            + " targetProcess=" + info.processName
+                            + " elapsedMs=" + (SystemClock.uptimeMillis() - startMs),
+                    cause != null ? cause : execution
+            );
+            if (cause instanceof RemoteException) {
+                throw (RemoteException) cause;
+            }
+            return null;
+        } catch (Throwable rejected) {
+            ContainerDiagnosticLog.warn(
+                    "LimbusVA",
+                    "acquireProviderClient :x fallback submit rejected authority=" + info.authority
+                            + " targetProcess=" + info.processName
+                            + " elapsedMs=" + (SystemClock.uptimeMillis() - startMs),
+                    rejected
+            );
+            return null;
+        }
+
+        return wrapProviderClient(binder, uid, pid, pkg);
+    }
+
+    private IInterface wrapProviderClient(IBinder binder, int uid, int pid, String pkg) {
+        if (binder == null) {
+            return null;
+        }
+        IInterface contentProvider = ContentProviderNative.asInterface.call(binder);
+        if (contentProvider == null) {
+            return null;
+        }
+        if (uid == 0 || pid == 0 || TextUtils.isEmpty(pkg)) {
+            return contentProvider;
+        }
+        return VAContentProviderProxy.wrapper(contentProvider, uid, pid, pkg);
+    }
+
+    private DirectAcquireResult acquireProviderDirectWithTimeout(
+            final IInterface shadowProvider,
+            final String stubAuthority,
+            final ProviderInfo info,
+            long timeoutMs
+    ) {
+        Future<DirectAcquireResult> future = null;
+        try {
+            future = sProviderAcquireExecutor.submit(new Callable<DirectAcquireResult>() {
+                @Override
+                public DirectAcquireResult call() {
+                    return invokeShadowAcquireProvider(shadowProvider, stubAuthority, info);
+                }
+            });
+            return future.get(timeoutMs, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException timeout) {
+            if (future != null) {
+                future.cancel(true);
+            }
+            return DirectAcquireResult.timedOut();
+        } catch (InterruptedException interrupted) {
+            if (future != null) {
+                future.cancel(true);
+            }
+            Thread.currentThread().interrupt();
+            return DirectAcquireResult.failed("interrupted");
+        } catch (ExecutionException execution) {
+            Throwable cause = execution.getCause();
+            return DirectAcquireResult.failed(
+                    cause != null ? cause.getClass().getSimpleName() + ":" + cause.getMessage() : "execution_error"
+            );
+        } catch (Throwable rejected) {
+            return DirectAcquireResult.failed(rejected.getClass().getSimpleName() + ":" + rejected.getMessage());
+        }
+    }
+
+    private DirectAcquireResult invokeShadowAcquireProvider(
+            IInterface shadowProvider,
+            String stubAuthority,
+            ProviderInfo info
+    ) {
+        try {
+            Bundle extras = new Bundle();
+            extras.putParcelable(ShadowContentProvider.EXTRA_PROVIDER_INFO, info);
+            Bundle res = invokeIContentProviderCall(
+                    shadowProvider,
+                    stubAuthority,
+                    ShadowContentProvider.METHOD_ACQUIRE_PROVIDER,
+                    null,
+                    extras
+            );
+            if (res == null) {
+                return DirectAcquireResult.failed("null_bundle");
+            }
+            int targetPid = res.getInt(ShadowContentProvider.EXTRA_PROVIDER_PID, -1);
+            IBinder binder = BundleCompat.getBinder(res, ShadowContentProvider.EXTRA_PROVIDER_BINDER);
+            if (binder == null) {
+                return DirectAcquireResult.empty(targetPid, "null_binder");
+            }
+            return DirectAcquireResult.hit(binder, targetPid);
+        } catch (Throwable error) {
+            return DirectAcquireResult.failed(error.getClass().getSimpleName() + ":" + error.getMessage());
+        }
+    }
+
+    /**
+     * 直接在系统 AMS 返回的宿主 IContentProvider 代理上反射调用 {@code call(...)}，
+     * 兼容 Android 8~17 的不同方法签名，避免重新进入 {@code ContentResolver -> GetContentProvider} Hook。
+     */
+    private Bundle invokeIContentProviderCall(
+            IInterface provider,
+            String authority,
+            String methodName,
+            String arg,
+            Bundle extras
+    ) throws Exception {
+        Context hostContext = VirtualCore.get().getContext();
+        String hostPkg = hostContext != null ? hostContext.getPackageName() : VirtualCore.get().getHostPkg();
+        for (Method candidate : provider.getClass().getMethods()) {
+            if (!"call".equals(candidate.getName())) {
+                continue;
+            }
+            Class<?>[] params = candidate.getParameterTypes();
+            if (params.length < 4 || params[params.length - 1] != Bundle.class) {
+                continue;
+            }
+            if (params.length == 5
+                    && "android.content.AttributionSource".equals(params[0].getName())
+                    && params[1] == String.class
+                    && params[2] == String.class
+                    && params[3] == String.class) {
+                Object attributionSource = null;
+                if (hostContext != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    attributionSource = hostContext.getAttributionSource();
+                }
+                if (attributionSource != null) {
+                    return (Bundle) candidate.invoke(provider, attributionSource, authority, methodName, arg, extras);
+                }
+            } else if (params.length == 6
+                    && params[0] == String.class
+                    && params[1] == String.class
+                    && params[2] == String.class
+                    && params[3] == String.class
+                    && params[4] == String.class) {
+                return (Bundle) candidate.invoke(provider, hostPkg, null, authority, methodName, arg, extras);
+            } else if (params.length == 5
+                    && params[0] == String.class
+                    && params[1] == String.class
+                    && params[2] == String.class
+                    && params[3] == String.class) {
+                return (Bundle) candidate.invoke(provider, hostPkg, authority, methodName, arg, extras);
+            } else if (params.length == 4
+                    && params[0] == String.class
+                    && params[1] == String.class
+                    && params[2] == String.class) {
+                return (Bundle) candidate.invoke(provider, hostPkg, methodName, arg, extras);
+            }
+        }
+        throw new NoSuchMethodException("No compatible IContentProvider.call signature on " + provider.getClass().getName());
+    }
+
+    private static final class DirectAcquireResult {
+        final IBinder binder;
+        final int targetPid;
+        final boolean timedOut;
+        final String reason;
+
+        private DirectAcquireResult(IBinder binder, int targetPid, boolean timedOut, String reason) {
+            this.binder = binder;
+            this.targetPid = targetPid;
+            this.timedOut = timedOut;
+            this.reason = reason;
+        }
+
+        static DirectAcquireResult hit(IBinder binder, int targetPid) {
+            return new DirectAcquireResult(binder, targetPid, false, "ok");
+        }
+
+        static DirectAcquireResult empty(int targetPid, String reason) {
+            return new DirectAcquireResult(null, targetPid, false, reason);
+        }
+
+        static DirectAcquireResult timedOut() {
+            return new DirectAcquireResult(null, -1, true, "timeout");
+        }
+
+        static DirectAcquireResult failed(String reason) {
+            return new DirectAcquireResult(null, -1, false, reason);
+        }
     }
 
     public void addOrUpdateIntentSender(IntentSenderData sender) throws RemoteException {

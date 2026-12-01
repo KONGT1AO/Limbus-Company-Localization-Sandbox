@@ -28,6 +28,7 @@ import android.view.WindowInsets;
 import android.webkit.WebView;
 import android.webkit.WebSettings;
 
+import com.lody.virtual.client.NativeEngine;
 import com.lody.virtual.client.VClient;
 import com.lody.virtual.client.core.InvocationStubManager;
 import com.lody.virtual.client.core.VirtualCore;
@@ -52,6 +53,12 @@ import java.lang.reflect.Proxy;
 import java.util.Collections;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 import mirror.android.app.ActivityThread;
 import mirror.android.app.LoadedApk;
@@ -84,6 +91,18 @@ public final class AppInstrumentation extends InstrumentationDelegate implements
     private static final Map<IBinder, ComponentName> sMicrogSignInCallingActivities =
             Collections.synchronizedMap(new WeakHashMap<IBinder, ComponentName>());
     private static boolean sOplusActivityManagerFallbackAttempted;
+    private static final long LIMBUS_PAUSE_STALL_DUMP_DELAY_MS = 1200L;
+    private static final long LIMBUS_STALL_DUMP_COOLDOWN_MS = 10000L;
+    private static final AtomicLong sLastLimbusStallDumpUptimeMs = new AtomicLong(0L);
+    private static final ScheduledExecutorService sLimbusPauseWatchdog =
+            Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
+                @Override
+                public Thread newThread(Runnable runnable) {
+                    Thread thread = new Thread(runnable, "LimbusPauseWatchdog");
+                    thread.setDaemon(true);
+                    return thread;
+                }
+            });
 
     private static AppInstrumentation gDefault;
     private final WeakHashMap<Activity, StubActivityRecord> pendingStubRecords = new WeakHashMap<>();
@@ -767,10 +786,124 @@ public final class AppInstrumentation extends InstrumentationDelegate implements
 
     @Override
     public void callActivityOnPause(Activity activity) {
-        if (activity != null && LIMBUS_PACKAGE.equals(activity.getPackageName())) {
+        boolean isLimbus = activity != null && LIMBUS_PACKAGE.equals(activity.getPackageName());
+        ScheduledFuture<?> stallDumpTask = null;
+        if (isLimbus) {
             LimbusOrientationManager.get().onPause(activity);
+            stallDumpTask = scheduleLimbusPauseStallDump();
         }
-        super.callActivityOnPause(activity);
+        try {
+            super.callActivityOnPause(activity);
+        } finally {
+            if (stallDumpTask != null) {
+                stallDumpTask.cancel(false);
+            }
+        }
+    }
+
+    /**
+     * 当 UnityMain 发生原生死锁时，UnityPlayer.onPause() 会卡住约 2000ms 后超时。
+     * 在 1200ms 节点由独立守护线程抓取 UnityMain/渲染线程原生调用栈与 Java 调用栈，正常切换时会被立刻取消且零开销。
+     */
+    private static ScheduledFuture<?> scheduleLimbusPauseStallDump() {
+        try {
+            return sLimbusPauseWatchdog.schedule(new Runnable() {
+                @Override
+                public void run() {
+                    long now = android.os.SystemClock.uptimeMillis();
+                    long previous = sLastLimbusStallDumpUptimeMs.get();
+                    if (now - previous < LIMBUS_STALL_DUMP_COOLDOWN_MS) {
+                        return;
+                    }
+                    if (!sLastLimbusStallDumpUptimeMs.compareAndSet(previous, now)) {
+                        return;
+                    }
+                    int sampled = NativeEngine.dumpLimbusThreadBacktraces("onPause-stall-1200ms");
+                    dumpLimbusJavaThreadStacks("onPause-stall-1200ms");
+                    Log.w("LimbusVA", "Limbus onPause stalled >=1200ms; dumped native thread backtraces sampled=" + sampled);
+                }
+            }, LIMBUS_PAUSE_STALL_DUMP_DELAY_MS, TimeUnit.MILLISECONDS);
+        } catch (Throwable error) {
+            Log.w("LimbusVA", "Unable to schedule Limbus onPause stall dump", error);
+            return null;
+        }
+    }
+
+    /**
+     * 轻量采集关键线程（尤其是 UnityMain 与含 Process/exec 调用栈的线程）的 Java 调用栈，
+     * 落盘至独立的 runtime-java_stack.log 并同步输出到 logcat，辅助定位 JNI 阻塞源头。
+     */
+    public static void dumpLimbusJavaThreadStacks(String reason) {
+        try {
+            Map<Thread, StackTraceElement[]> all = Thread.getAllStackTraces();
+            StringBuilder sb = new StringBuilder(4096);
+            sb.append("=== LimbusJavaStack ts=")
+                    .append(System.currentTimeMillis())
+                    .append(" pid=").append(android.os.Process.myPid())
+                    .append(" reason=").append(reason)
+                    .append(" totalThreads=").append(all.size())
+                    .append(" ===\n");
+            int dumped = 0;
+            for (Map.Entry<Thread, StackTraceElement[]> entry : all.entrySet()) {
+                Thread t = entry.getKey();
+                StackTraceElement[] frames = entry.getValue();
+                if (t == null || frames == null) {
+                    continue;
+                }
+                String name = t.getName() != null ? t.getName() : "";
+                boolean match = "main".equals(name)
+                        || name.contains("Unity")
+                        || name.contains("Thread-7")
+                        || name.contains("Thread-8")
+                        || name.contains("Thread-18")
+                        || name.contains("Thread-27");
+                if (!match) {
+                    for (StackTraceElement f : frames) {
+                        String cls = f.getClassName();
+                        if (cls != null && (cls.contains("UNIXProcess")
+                                || cls.contains("ProcessBuilder")
+                                || cls.contains("ProcessImpl")
+                                || cls.contains("appsealing")
+                                || cls.contains("UnityPlayer"))) {
+                            match = true;
+                            break;
+                        }
+                    }
+                }
+                if (!match) {
+                    continue;
+                }
+                sb.append("  thread=\"").append(name)
+                        .append("\" id=").append(t.getId())
+                        .append(" state=").append(t.getState())
+                        .append(" frames=").append(frames.length)
+                        .append('\n');
+                int limit = Math.min(frames.length, 32);
+                for (int i = 0; i < limit; i++) {
+                    sb.append("    at ").append(frames[i].toString()).append('\n');
+                }
+                dumped++;
+                if (dumped >= 16) {
+                    break;
+                }
+            }
+            String payload = sb.toString();
+            Log.w("LimbusVA", payload);
+            java.io.File outFile = new java.io.File(
+                    "/data/user/0/io.limbuspe.box/no_backup/diagnostics/runtime-java_stack.log");
+            java.io.File parent = outFile.getParentFile();
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs();
+            }
+            java.io.FileOutputStream fos = new java.io.FileOutputStream(outFile, true);
+            try {
+                fos.write(payload.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            } finally {
+                fos.close();
+            }
+        } catch (Throwable error) {
+            Log.w("LimbusVA", "Unable to dump Limbus Java thread stacks reason=" + reason, error);
+        }
     }
 
 

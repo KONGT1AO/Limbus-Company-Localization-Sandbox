@@ -94,4 +94,6 @@ bool preloadLimbusAppSealing(const char *nativeLibraryDir);
 
 int maintainLimbusAppSealingPatches();
 
+int dumpLimbusThreadBacktraces(const char *reason);
+
 #endif //NDK_HOOK_H

@@ -1662,26 +1662,41 @@ public final class VClient extends IVClient.Stub {
 
     private static void startLimbusAppSealingPatchMaintainer() {
         Thread maintainer = new Thread(() -> {
-            long deadline = System.currentTimeMillis() + 30_000L;
+            // build 291：小米平板 6 Pro build 287 诊断包显示维护线程 30 秒到期停止后 0.7 秒即进入
+            // Crashpad 崩溃流程。前 30 秒保持 2ms 高频，之后改为 200ms 低频持续维护补丁与信号守卫，
+            // 不再停止（守护线程，随进程退出）。
+            long highFrequencyDeadline = System.currentTimeMillis() + 30_000L;
+            boolean lowFrequency = false;
             int checks = 0;
             int restores = 0;
             int result = 0;
-            while (System.currentTimeMillis() < deadline) {
+            while (true) {
                 result = NativeEngine.maintainLimbusAppSealingPatches();
                 checks++;
                 if (result == 2) {
                     restores++;
+                    if (lowFrequency) {
+                        ContainerDiagnosticLog.warn("LimbusVA",
+                                "AppSealing precise patch restored in low-frequency phase checks="
+                                        + checks + " restores=" + restores);
+                    }
                 } else if (result < 0) {
                     break;
                 }
+                if (!lowFrequency && System.currentTimeMillis() >= highFrequencyDeadline) {
+                    lowFrequency = true;
+                    ContainerDiagnosticLog.info("LimbusVA",
+                            "AppSealing precise patch maintainer entered low-frequency phase checks="
+                                    + checks + " restores=" + restores + " result=" + result);
+                }
                 try {
-                    Thread.sleep(2L);
+                    Thread.sleep(lowFrequency ? 200L : 2L);
                 } catch (InterruptedException ignored) {
                     Thread.currentThread().interrupt();
                     break;
                 }
             }
-            Log.i("LimbusVA", "AppSealing precise patch maintainer stopped checks="
+            ContainerDiagnosticLog.warn("LimbusVA", "AppSealing precise patch maintainer stopped checks="
                     + checks + " restores=" + restores + " result=" + result);
         }, "limbus-appsealing-patch-maintainer");
         maintainer.setDaemon(true);

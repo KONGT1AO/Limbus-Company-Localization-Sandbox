@@ -13,6 +13,7 @@ import com.lody.virtual.client.interfaces.IInjector;
 import com.lody.virtual.client.ipc.VActivityManager;
 import com.lody.virtual.helper.AvoidRecursive;
 import com.lody.virtual.helper.compat.BuildCompat;
+import com.lody.virtual.helper.utils.ContainerDiagnosticLog;
 import com.lody.virtual.helper.utils.VLog;
 import com.lody.virtual.remote.InstalledAppInfo;
 import com.lody.virtual.remote.StubActivityRecord;
@@ -93,7 +94,11 @@ public class HCallbackStub implements Handler.Callback, IInjector {
                         return true;
                     }
                 } else if (SCHEDULE_CRASH == msg.what) {
-                    String crashReason = (String) msg.obj;
+                    // Android 13+ posts SomeArgs(arg1=reason, arg2=extras) instead of a String;
+                    // a blind String cast crashed the game process (build 290).
+                    String crashReason = describeScheduleCrashReason(msg.obj);
+                    ContainerDiagnosticLog.warn(TAG,
+                            "Swallow system SCHEDULE_CRASH reason=" + crashReason);
                     new RemoteException(crashReason).printStackTrace();
                     return true;
                 }
@@ -105,6 +110,27 @@ public class HCallbackStub implements Handler.Callback, IInjector {
             }
         }
         return false;
+    }
+
+    static String describeScheduleCrashReason(Object payload) {
+        if (payload == null) {
+            return "null";
+        }
+        if (payload instanceof String) {
+            return (String) payload;
+        }
+        if ("com.android.internal.os.SomeArgs".equals(payload.getClass().getName())) {
+            try {
+                Field arg1 = payload.getClass().getField("arg1");
+                Object reason = arg1.get(payload);
+                if (reason != null) {
+                    return String.valueOf(reason);
+                }
+            } catch (Throwable ignored) {
+                // Fall through to the generic description below.
+            }
+        }
+        return payload.getClass().getName();
     }
 
     private boolean handleExecuteTransaction(Message msg) {

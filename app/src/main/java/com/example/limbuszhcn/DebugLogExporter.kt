@@ -36,6 +36,9 @@ internal class DebugLogExporter(private val context: Context) {
         containerStatus: ContainerStatus,
         activeTranslation: PatchInstallSummary?
     ): File {
+        val threadDumpFile = File(context.noBackupFilesDir, "diagnostics/runtime-thread_dump.log")
+        requestRunningGameThreadDump(threadDumpFile)
+
         val outputDirectory = File(context.cacheDir, "diagnostics").apply {
             require(isDirectory || mkdirs()) { "无法创建诊断目录" }
             listFiles()?.filter { it.name.startsWith(FILE_PREFIX) }?.forEach(File::delete)
@@ -74,6 +77,29 @@ internal class DebugLogExporter(private val context: Context) {
                     MAX_NATIVE_SIGNAL_BYTES
                 )
             )
+            zip.writeText(
+                "runtime-thread_dump.txt",
+                readOptionalDiagnosticFile(
+                    threadDumpFile,
+                    MAX_NATIVE_SIGNAL_BYTES
+                )
+            )
+            zip.writeText(
+                "runtime-java_stack.txt",
+                readOptionalDiagnosticFile(
+                    File(context.noBackupFilesDir, "diagnostics/runtime-java_stack.log"),
+                    MAX_NATIVE_SIGNAL_BYTES
+                )
+            )
+            zip.writeText(
+                "runtime-exec_trace.txt",
+                readOptionalDiagnosticFile(
+                    File(context.noBackupFilesDir, "diagnostics/runtime-exec_trace.log"),
+                    MAX_NATIVE_SIGNAL_BYTES
+                )
+            )
+            // build 293：附带设备自身的 bionic libc（系统公开文件，不含个人数据），
+            // 用于把致命信号与钩子完整性记录中的 libc 偏移离线对应到函数名。
             zip.writeText("logcat.txt", collectLogcat())
             zip.writeText("crash-logcat.txt", collectCrashLogcat())
             val exits = collectExitReasons()
@@ -88,6 +114,36 @@ internal class DebugLogExporter(private val context: Context) {
             "诊断包超过大小限制"
         }
         return output
+    }
+
+    private fun requestRunningGameThreadDump(threadDumpFile: File) {
+        runCatching {
+            val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                ?: return
+            val hasVirtualProcess = activityManager.runningAppProcesses
+                ?.any {
+                    it.processName.startsWith("${context.packageName}:p") ||
+                        it.processName.startsWith("com.ProjectMoon.LimbusCompany")
+                } == true
+            if (!hasVirtualProcess) {
+                return
+            }
+            val diagDir = threadDumpFile.parentFile ?: return
+            diagDir.mkdirs()
+            val beforeLength = if (threadDumpFile.isFile) threadDumpFile.length() else -1L
+            val beforeMtime = if (threadDumpFile.isFile) threadDumpFile.lastModified() else -1L
+            val triggerFile = File(diagDir, LimbusZhCNApplication.THREAD_DUMP_TRIGGER_FILE_NAME)
+            triggerFile.writeText("diagnostics-export:${System.currentTimeMillis()}\n")
+            val deadline = System.currentTimeMillis() + 1200L
+            while (System.currentTimeMillis() < deadline) {
+                if (threadDumpFile.isFile &&
+                    (threadDumpFile.length() != beforeLength || threadDumpFile.lastModified() != beforeMtime)
+                ) {
+                    break
+                }
+                Thread.sleep(45L)
+            }
+        }
     }
 
     private fun runtimeSummary(
