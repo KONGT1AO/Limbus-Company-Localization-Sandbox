@@ -95,6 +95,7 @@ import com.example.limbuszhcn.update.LauncherSelfUpdateManager
 import com.example.limbuszhcn.update.LauncherSelfUpdatePolicy
 import com.example.limbuszhcn.update.LauncherUpdateRelease
 import com.example.limbuszhcn.update.LauncherUpdateState
+import com.example.limbuszhcn.update.NoTranslationUpdateException
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -242,6 +243,9 @@ class MainActivity : ComponentActivity() {
             }
             var githubReleaseUrl by remember {
                 mutableStateOf(preferences.nonBlankString(KEY_GITHUB_RELEASE_URL, DEFAULT_GITHUB_RELEASE_URL))
+            }
+            var autoTranslationUpdate by remember {
+                mutableStateOf(preferences.getBoolean(KEY_AUTO_TRANSLATION_UPDATE, true))
             }
             var busy by remember { mutableStateOf(false) }
             var busyMessage by remember { mutableStateOf("正在准备容器与汉化环境...") }
@@ -621,6 +625,34 @@ class MainActivity : ComponentActivity() {
                     pendingGameRestartForNewIndex = true
                 }
 
+                val now = System.currentTimeMillis()
+                val lastCheck = preferences.getLong(KEY_LAST_AUTO_TRANSLATION_CHECK, 0L)
+                val autoUpdateDue = now - lastCheck !in 0 until AUTO_TRANSLATION_CHECK_INTERVAL_MS
+                val source = githubReleaseUrl.trim().trimEnd('/')
+                val usesDefaultSource = source.equals(DEFAULT_GITHUB_RELEASE_URL, ignoreCase = true) ||
+                    source.equals("$DEFAULT_GITHUB_RELEASE_URL/latest", ignoreCase = true)
+                var autoUpdateFailed = false
+                var onlinePatch: PatchInstallSummary? = null
+                if (translationEnabled && autoTranslationUpdate && usesDefaultSource && autoUpdateDue && droppedIn == null) {
+                    updateLaunchStage("步骤 2/4：检查都市零协会汉化更新...")
+                    preferences.edit().putLong(KEY_LAST_AUTO_TRANSLATION_CHECK, now).apply()
+                    try {
+                        onlinePatch = installer.installFromGitHub(
+                            releaseUrl = "$DEFAULT_GITHUB_RELEASE_URL/latest",
+                            installedVersion = installer.latestCachedPatchMetadata()?.version?.toLongOrNull(),
+                            automatic = true
+                        )
+                        if (onlinePatch.indexActivated) {
+                            pendingGameRestartForNewIndex = true
+                        }
+                    } catch (_: NoTranslationUpdateException) {
+                        // 当前选用的汉化已经是最新版本。
+                    } catch (error: Exception) {
+                        PersistentDiagnosticLog.warn(TAG, "Automatic translation update failed", error)
+                        autoUpdateFailed = true
+                    }
+                }
+
                 var patchNote = ""
                 if (!translationEnabled) {
                     updateLaunchStage("步骤 3/4：检查汉化开关...")
@@ -629,6 +661,8 @@ class MainActivity : ComponentActivity() {
                         pendingGameRestartForNewIndex = true
                     }
                     patchNote = "纯净官方原版模式"
+                } else if (onlinePatch != null) {
+                    patchNote = installResultMessage(onlinePatch, "都市零协会")
                 } else if (installer.latestCachedPatchMetadata() != null) {
                     updateLaunchStage("步骤 3/4：检查汉化索引状态...")
                     val needsRecompile =
@@ -668,7 +702,8 @@ class MainActivity : ComponentActivity() {
                     throw error
                 }
                 val elapsedMillis = SystemClock.elapsedRealtime() - startedAt
-                return "$prepared；$patchNote；启动前检查耗时 ${elapsedMillis}ms"
+                val updateNote = if (autoUpdateFailed) "；本次在线汉化更新失败" else ""
+                return "$prepared；$patchNote$updateNote；启动前检查耗时 ${elapsedMillis}ms"
             }
 
             fun runResourceTransfer(uri: Uri, exporting: Boolean) {
@@ -782,6 +817,7 @@ class MainActivity : ComponentActivity() {
                     translationEnabled = translationEnabled,
                     compatibilityReport = compatibilityReport,
                     githubReleaseUrl = githubReleaseUrl,
+                    autoTranslationUpdate = autoTranslationUpdate,
                     busy = busy,
                     busyMessage = busyMessage,
                     gameRunning = gameRunning,
@@ -934,6 +970,13 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onGithubReleaseUrlChange = { githubReleaseUrl = it },
+                    onToggleAutoTranslationUpdate = { enabled ->
+                        autoTranslationUpdate = enabled
+                        preferences.edit()
+                            .putBoolean(KEY_AUTO_TRANSLATION_UPDATE, enabled)
+                            .remove(KEY_LAST_AUTO_TRANSLATION_CHECK)
+                            .apply()
+                    },
                     onPullFromGithubClick = {
                         runTask("正在从在线 Releases 下载并更新汉化...") {
                             preferences.edit().putString(KEY_GITHUB_RELEASE_URL, githubReleaseUrl.trim()).apply()
@@ -1669,6 +1712,9 @@ class MainActivity : ComponentActivity() {
         private const val EXTRA_MICROG_APK_PATHS = "microg_apk_paths"
         private const val EXTRA_MICROG_APK_URLS = "microg_apk_urls"
         private const val KEY_GITHUB_RELEASE_URL = "github_release_url"
+        private const val KEY_AUTO_TRANSLATION_UPDATE = "auto_translation_update"
+        private const val KEY_LAST_AUTO_TRANSLATION_CHECK = "last_auto_translation_check"
+        private const val AUTO_TRANSLATION_CHECK_INTERVAL_MS = 60 * 60 * 1_000L
         private const val KEY_TRANSLATION_ENABLED = "translation_enabled"
         private const val KEY_NOTIFICATION_PERMISSION_REQUESTED = "notification_permission_requested"
         private const val LEGACY_KEY_RELAY_BASE_URL = "relay_base_url"
@@ -2294,6 +2340,7 @@ private fun LimbusPeScreenPreview() {
                 warnings = emptyList()
             ),
             githubReleaseUrl = "https://github.com/LocalizeLimbusCompany/LocalizeLimbusCompany/releases",
+            autoTranslationUpdate = true,
             busy = false,
             busyMessage = "",
             gameRunning = false,
@@ -2310,6 +2357,7 @@ private fun LimbusPeScreenPreview() {
             onOpenCompatibilitySettings = {},
             onSyncInstalledGame = {},
             onGithubReleaseUrlChange = {},
+            onToggleAutoTranslationUpdate = {},
             onPullFromGithubClick = {},
             onExportResources = {},
             onImportResources = {},

@@ -7,6 +7,7 @@ import com.example.limbuszhcn.gamefs.PatchUninstallSummary
 import com.example.limbuszhcn.update.InstallGitHubReleaseRequest
 import com.example.limbuszhcn.update.PatchManifest
 import com.example.limbuszhcn.update.TranslationUpdateManager
+import com.example.limbuszhcn.update.UrlConnectionHttpTransport
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
@@ -38,23 +39,36 @@ class ContainerPatchInstaller(
      *
      * @param releaseUrl 公开的 GitHub Releases 页面或兼容的 GitHub API 地址。
      * @param installedVersion 已知的本地汉化版本；非空时仅接受更高版本。
+     * @param automatic 启动游戏前的自动更新需要校验发布摘要，并缩短网络失败等待时间。
      * @return 本次索引编译、资源就绪度和激活状态摘要。
      */
     fun installFromGitHub(
         releaseUrl: String,
         installedVersion: Long? = null,
-        downloadDirectory: Path = cacheRoot.resolve("downloads")
+        downloadDirectory: Path = cacheRoot.resolve("downloads"),
+        automatic: Boolean = false
     ): PatchInstallSummary {
-        val result = TranslationUpdateManager().installFromGitHub(
+        val manager = if (automatic) {
+            TranslationUpdateManager(
+                transport = UrlConnectionHttpTransport(connectTimeoutMillis = 5_000, maxReadTimeoutMillis = 10_000)
+            )
+        } else {
+            TranslationUpdateManager()
+        }
+        val result = manager.installFromGitHub(
             InstallGitHubReleaseRequest(
                 releaseUrl = releaseUrl,
                 downloadCacheRoot = downloadDirectory,
                 patchCacheRoot = cacheRoot.resolve("patch-cache"),
-                installedVersion = installedVersion
+                installedVersion = installedVersion,
+                automatic = automatic
             )
         )
-        pinActivePatch(result.manifest.requestedVersion)
-        return activateRedirect(result.outputDirectory, result.manifest)
+        val summary = activateRedirect(result.outputDirectory, result.manifest)
+        if (!summary.indexActivated) {
+            pinActivePatch(result.manifest.requestedVersion)
+        }
+        return summary
     }
 
     /**

@@ -109,6 +109,7 @@ internal fun LimbusPeScreenRedesign(
     translationEnabled: Boolean,
     compatibilityReport: DeviceCompatibilityReport,
     githubReleaseUrl: String,
+    autoTranslationUpdate: Boolean,
     busy: Boolean,
     busyMessage: String,
     gameRunning: Boolean,
@@ -125,6 +126,7 @@ internal fun LimbusPeScreenRedesign(
     onOpenCompatibilitySettings: () -> Unit,
     onSyncInstalledGame: () -> Unit,
     onGithubReleaseUrlChange: (String) -> Unit,
+    onToggleAutoTranslationUpdate: (Boolean) -> Unit,
     onPullFromGithubClick: () -> Unit,
     onExportResources: () -> Unit,
     onImportResources: () -> Unit,
@@ -246,10 +248,12 @@ internal fun LimbusPeScreenRedesign(
                     HostTab.Maintenance -> MaintenancePage(
                         containerStatus = containerStatus,
                         githubReleaseUrl = githubReleaseUrl,
+                        autoTranslationUpdate = autoTranslationUpdate,
                         busy = busy,
                         message = message,
                         onSyncInstalledGame = onSyncInstalledGame,
                         onGithubReleaseUrlChange = onGithubReleaseUrlChange,
+                        onToggleAutoTranslationUpdate = onToggleAutoTranslationUpdate,
                         onPullFromGithubClick = onPullFromGithubClick,
                         onExportResources = onExportResources,
                         onImportResources = onImportResources,
@@ -928,10 +932,12 @@ private fun TranslationPage(
 private fun MaintenancePage(
     containerStatus: ContainerStatus,
     githubReleaseUrl: String,
+    autoTranslationUpdate: Boolean,
     busy: Boolean,
     message: String,
     onSyncInstalledGame: () -> Unit,
     onGithubReleaseUrlChange: (String) -> Unit,
+    onToggleAutoTranslationUpdate: (Boolean) -> Unit,
     onPullFromGithubClick: () -> Unit,
     onExportResources: () -> Unit,
     onImportResources: () -> Unit,
@@ -1008,6 +1014,18 @@ private fun MaintenancePage(
             title = "汉化源连接",
             badge = "可选"
         ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("启动时自动更新都市零协会汉化", modifier = Modifier.weight(1f))
+                Switch(
+                    checked = autoTranslationUpdate,
+                    onCheckedChange = onToggleAutoTranslationUpdate,
+                    enabled = !busy
+                )
+            }
             OutlinedTextField(
                 value = githubReleaseUrl,
                 onValueChange = onGithubReleaseUrlChange,

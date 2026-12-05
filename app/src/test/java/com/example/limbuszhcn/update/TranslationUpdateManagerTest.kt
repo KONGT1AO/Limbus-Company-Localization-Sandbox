@@ -59,7 +59,9 @@ class TranslationUpdateManagerTest {
             InstallGitHubReleaseRequest(
                 releaseUrl = "https://github.com/LocalizeLimbusCompany/LocalizeLimbusCompany/releases",
                 downloadCacheRoot = workDir.resolve("downloads"),
-                patchCacheRoot = workDir.resolve("patch-cache")
+                patchCacheRoot = workDir.resolve("patch-cache"),
+                installedVersion = 2026050701L,
+                automatic = true
             )
         )
 
@@ -73,6 +75,42 @@ class TranslationUpdateManagerTest {
             ),
             transport.paths
         )
+    }
+
+    @Test
+    fun automaticUpdateSkipsCurrentVersionAndRejectsArchiveWithoutDigest() {
+        val workDir = Files.createTempDirectory("limbus-auto-update-test")
+        val apiPath = "/repos/LocalizeLimbusCompany/LocalizeLimbusCompany/releases/latest"
+        val releaseJson = """
+            {
+              "tag_name":"2026112801",
+              "assets":[{
+                "url":"https://api.github.com/repos/LocalizeLimbusCompany/LocalizeLimbusCompany/releases/assets/1",
+                "name":"LimbusLocalize_2026112801.zip",
+                "digest":null,
+                "browser_download_url":"https://github.com/LocalizeLimbusCompany/LocalizeLimbusCompany/releases/download/2026112801/LimbusLocalize_2026112801.zip"
+              }]
+            }
+        """.trimIndent()
+        val request = InstallGitHubReleaseRequest(
+            releaseUrl = "https://github.com/LocalizeLimbusCompany/LocalizeLimbusCompany/releases/latest",
+            downloadCacheRoot = workDir.resolve("downloads"),
+            patchCacheRoot = workDir.resolve("patch-cache"),
+            installedVersion = 2026112801L,
+            automatic = true
+        )
+        val current = FakeTransport(mapOf(apiPath to HttpResponse(200, -1, releaseJson.byteInput())))
+        assertThrows(NoTranslationUpdateException::class.java) {
+            TranslationUpdateManager(transport = current).installFromGitHub(request)
+        }
+        assertEquals(listOf(apiPath), current.paths)
+
+        val missingDigest = FakeTransport(mapOf(apiPath to HttpResponse(200, -1, releaseJson.byteInput())))
+        val error = assertThrows(TranslationProtocolException::class.java) {
+            TranslationUpdateManager(transport = missingDigest).installFromGitHub(request.copy(installedVersion = null))
+        }
+        assertEquals("Automatic updates require a published SHA-256", error.message)
+        assertEquals(listOf(apiPath), missingDigest.paths)
     }
 
     /** 验证 SHA-256 匹配时不再发起 GitHub 归档下载请求。 */
