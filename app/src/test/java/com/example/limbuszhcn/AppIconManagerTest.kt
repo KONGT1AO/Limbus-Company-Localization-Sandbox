@@ -30,9 +30,10 @@ class AppIconManagerTest {
     @Test
     fun `presets have unique ids aliases drawables and single default`() {
         val presets = AppIconPreset.entries
-        assertEquals(14, presets.size)
+        assertEquals(15, presets.size)
         assertEquals(
             listOf(
+                "xicun",
                 "pwie",
                 "dante",
                 "yi_sang",
@@ -54,15 +55,15 @@ class AppIconManagerTest {
         assertEquals(presets.size, presets.map { it.aliasClassName }.toSet().size)
         assertEquals(presets.size, presets.map { it.iconRes }.toSet().size)
         assertEquals(1, presets.count { it.isDefault })
-        assertEquals(AppIconPreset.PWIE, presets.single { it.isDefault })
-        assertEquals(AppIconPreset.PWIE, AppIconPreset.defaultPreset)
+        assertEquals(AppIconPreset.XICUN, presets.single { it.isDefault })
+        assertEquals(AppIconPreset.XICUN, AppIconPreset.defaultPreset)
     }
 
     @Test
-    fun `initial default manifest state resolves to Pwie and ignores redundant switch`() {
+    fun `initial default manifest state resolves to Xicun and ignores redundant switch`() {
         val store = FakeComponentStateStore()
-        assertEquals(AppIconPreset.PWIE, AppIconManager.currentPreset(store))
-        assertFalse(AppIconManager.applyPreset(store, AppIconPreset.PWIE))
+        assertEquals(AppIconPreset.XICUN, AppIconManager.currentPreset(store))
+        assertFalse(AppIconManager.applyPreset(store, AppIconPreset.XICUN))
         assertTrue(store.operations.isEmpty())
     }
 
@@ -70,6 +71,16 @@ class AppIconManagerTest {
     fun `switching to sinners enables target alias before disabling others`() {
         val store = FakeComponentStateStore()
 
+        assertTrue(AppIconManager.applyPreset(store, AppIconPreset.PWIE))
+        assertEquals(AppIconPreset.PWIE, AppIconManager.currentPreset(store))
+        assertEquals(
+            AppIconPreset.PWIE.aliasClassName to true,
+            store.operations.first()
+        )
+        assertEquals(AppIconPreset.entries.size - 1, store.operations.drop(1).size)
+        assertFalse(AppIconManager.applyPreset(store, AppIconPreset.PWIE))
+
+        store.operations.clear()
         assertTrue(AppIconManager.applyPreset(store, AppIconPreset.YI_SANG))
         assertEquals(AppIconPreset.YI_SANG, AppIconManager.currentPreset(store))
         assertEquals(
@@ -81,7 +92,7 @@ class AppIconManagerTest {
         assertTrue(disabledAliases.all { !it.second })
         assertFalse(disabledAliases.any { it.first == AppIconPreset.YI_SANG.aliasClassName })
 
-        // 切换到格里高尔，同样应先启用目标别名并保留其余 13 项禁用顺序与幂等性
+        // 切换到格里高尔，同样应先启用目标别名并保留其余 14 项禁用顺序与幂等性
         store.operations.clear()
         assertTrue(AppIconManager.applyPreset(store, AppIconPreset.GREGOR))
         assertEquals(AppIconPreset.GREGOR, AppIconManager.currentPreset(store))
@@ -89,12 +100,12 @@ class AppIconManagerTest {
         assertEquals(AppIconPreset.entries.size - 1, store.operations.drop(1).size)
         assertFalse(AppIconManager.applyPreset(store, AppIconPreset.GREGOR))
 
-        // 再切换回当期默认噗咿
+        // 再切换回当期默认惜春
         store.operations.clear()
-        assertTrue(AppIconManager.applyPreset(store, AppIconPreset.PWIE))
-        assertEquals(AppIconPreset.PWIE, AppIconManager.currentPreset(store))
+        assertTrue(AppIconManager.applyPreset(store, AppIconPreset.XICUN))
+        assertEquals(AppIconPreset.XICUN, AppIconManager.currentPreset(store))
         assertEquals(
-            AppIconPreset.PWIE.aliasClassName to true,
+            AppIconPreset.XICUN.aliasClassName to true,
             store.operations.first()
         )
     }
@@ -120,7 +131,7 @@ class AppIconManagerTest {
         assertTrue(AppIconManager.reconcileAliasStates(store))
         assertEquals(
             PackageManager.COMPONENT_ENABLED_STATE_DISABLED,
-            store.getState(AppIconPreset.PWIE.aliasClassName)
+            store.getState(AppIconPreset.XICUN.aliasClassName)
         )
         assertEquals(
             PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
@@ -141,7 +152,7 @@ class AppIconManagerTest {
             AppIconManager.queuePreset(store, pendingStore, AppIconPreset.YI_SANG)
         )
         assertEquals(AppIconPreset.YI_SANG, AppIconManager.selectedPreset(store, pendingStore))
-        assertEquals(AppIconPreset.PWIE, AppIconManager.currentPreset(store))
+        assertEquals(AppIconPreset.XICUN, AppIconManager.currentPreset(store))
         assertTrue(store.operations.isEmpty())
 
         assertEquals(
@@ -154,13 +165,13 @@ class AppIconManagerTest {
         // 点回当前真实已生效图标时，自动撤销待切换队列
         assertEquals(
             IconSelectionOutcome.REVERTED_PENDING,
-            AppIconManager.queuePreset(store, pendingStore, AppIconPreset.PWIE)
+            AppIconManager.queuePreset(store, pendingStore, AppIconPreset.XICUN)
         )
         assertEquals(null, AppIconManager.pendingPreset(store, pendingStore))
-        assertEquals(AppIconPreset.PWIE, AppIconManager.selectedPreset(store, pendingStore))
+        assertEquals(AppIconPreset.XICUN, AppIconManager.selectedPreset(store, pendingStore))
         assertEquals(
             IconSelectionOutcome.ALREADY_ACTIVE,
-            AppIconManager.queuePreset(store, pendingStore, AppIconPreset.PWIE)
+            AppIconManager.queuePreset(store, pendingStore, AppIconPreset.XICUN)
         )
 
         // 重新选择格里高尔并在退后台时一次性应用且保持幂等

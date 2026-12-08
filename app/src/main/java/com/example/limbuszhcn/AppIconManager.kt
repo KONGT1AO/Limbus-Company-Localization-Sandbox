@@ -13,8 +13,8 @@ import androidx.annotation.DrawableRes
 /**
  * 预设桌面、通知栏与启动器图标清单。
  *
- * 首位始终为当期版本的默认图标（本期为「噗咿」），随后依次排列玩家「但丁」及
- * 01～13 号全部 12 位罪人，共计 14 个可切换预设入口。
+ * 首位始终为当期版本的默认图标（本期为「惜春」），随后依次排列往期默认「噗咿」、
+ * 玩家「但丁」及 01～13 号全部 12 位罪人，共计 15 个可切换预设入口。
  */
 enum class AppIconPreset(
     val id: String,
@@ -24,13 +24,20 @@ enum class AppIconPreset(
     @DrawableRes val iconRes: Int,
     val isDefault: Boolean = false
 ) {
+    XICUN(
+        id = "xicun",
+        displayName = "惜春",
+        sinnerNumber = "00",
+        aliasClassName = "com.example.limbuszhcn.MainActivityAliasDefault",
+        iconRes = R.drawable.app_icon_default_xicun,
+        isDefault = true
+    ),
     PWIE(
         id = "pwie",
         displayName = "噗咿",
         sinnerNumber = "00",
-        aliasClassName = "com.example.limbuszhcn.MainActivityAliasDefault",
-        iconRes = R.drawable.app_icon_default_pwie,
-        isDefault = true
+        aliasClassName = "com.example.limbuszhcn.MainActivityAliasPwie",
+        iconRes = R.drawable.app_icon_pwie
     ),
     DANTE(
         id = "dante",
@@ -126,7 +133,7 @@ enum class AppIconPreset(
 
     companion object {
         val defaultPreset: AppIconPreset
-            get() = entries.firstOrNull { it.isDefault } ?: PWIE
+            get() = entries.firstOrNull { it.isDefault } ?: XICUN
     }
 }
 

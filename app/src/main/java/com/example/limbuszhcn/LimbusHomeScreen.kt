@@ -71,9 +71,15 @@ import androidx.compose.ui.unit.sp
 import com.example.limbuszhcn.container.CachedPatchMetadata
 import com.example.limbuszhcn.container.ContainerStatus
 import com.example.limbuszhcn.gamefs.PatchInstallSummary
+import com.example.limbuszhcn.ui.ReleaseNotesMarkdownBox
 import com.example.limbuszhcn.ui.theme.LimbusSuccess
+import com.example.limbuszhcn.update.GitHubPackReleaseInfo
+import com.example.limbuszhcn.update.IncrementalPatchUiState
 import com.example.limbuszhcn.update.LauncherUpdateRelease
 import com.example.limbuszhcn.update.LauncherUpdateState
+import com.example.limbuszhcn.update.TranslationSource
+import com.example.limbuszhcn.update.TranslationSourceKind
+import com.example.limbuszhcn.update.TranslationSourceStore
 import java.io.File
 import kotlin.math.PI
 import kotlin.math.cos
@@ -108,7 +114,9 @@ internal fun LimbusPeScreenRedesign(
     dropInPath: String,
     translationEnabled: Boolean,
     compatibilityReport: DeviceCompatibilityReport,
-    githubReleaseUrl: String,
+    translationSources: List<TranslationSource> = TranslationSourceStore.BUILTIN_SOURCES,
+    selectedTranslationSource: TranslationSource = TranslationSourceStore.DEFAULT_SOURCE,
+    incrementalPatchState: IncrementalPatchUiState = IncrementalPatchUiState.Idle,
     busy: Boolean,
     busyMessage: String,
     gameRunning: Boolean,
@@ -124,8 +132,13 @@ internal fun LimbusPeScreenRedesign(
     onRequestBatteryOptimization: () -> Unit,
     onOpenCompatibilitySettings: () -> Unit,
     onSyncInstalledGame: () -> Unit,
-    onGithubReleaseUrlChange: (String) -> Unit,
+    onSelectTranslationSource: (String) -> Unit = {},
+    onAddTranslationSource: (name: String, url: String) -> String? = { _, _ -> null },
+    onUpdateTranslationSource: (id: String, name: String, url: String) -> String? = { _, _, _ -> null },
+    onDeleteTranslationSource: (String) -> Unit = {},
     onPullFromGithubClick: () -> Unit,
+    onCheckIncrementalPatchClick: () -> Unit = {},
+    onApplyIncrementalPatchClick: (GitHubPackReleaseInfo) -> Unit = {},
     onExportResources: () -> Unit,
     onImportResources: () -> Unit,
     onExportDebugLogs: () -> Unit,
@@ -234,8 +247,19 @@ internal fun LimbusPeScreenRedesign(
                         dropInPath = dropInPath,
                         translationEnabled = translationEnabled,
                         busy = busy,
+                        message = message,
                         hasDropInAccess = hasDropInAccess,
+                        translationSources = translationSources,
+                        selectedTranslationSource = selectedTranslationSource,
+                        incrementalPatchState = incrementalPatchState,
                         onToggleTranslationEnabled = onToggleTranslationEnabled,
+                        onSelectTranslationSource = onSelectTranslationSource,
+                        onAddTranslationSource = onAddTranslationSource,
+                        onUpdateTranslationSource = onUpdateTranslationSource,
+                        onDeleteTranslationSource = onDeleteTranslationSource,
+                        onPullFromGithubClick = onPullFromGithubClick,
+                        onCheckIncrementalPatchClick = onCheckIncrementalPatchClick,
+                        onApplyIncrementalPatchClick = onApplyIncrementalPatchClick,
                         onManagePacksClick = onManagePacksClick,
                         onImportArchiveClick = onImportArchiveClick,
                         onImportFolderClick = onImportFolderClick,
@@ -245,12 +269,9 @@ internal fun LimbusPeScreenRedesign(
 
                     HostTab.Maintenance -> MaintenancePage(
                         containerStatus = containerStatus,
-                        githubReleaseUrl = githubReleaseUrl,
                         busy = busy,
                         message = message,
                         onSyncInstalledGame = onSyncInstalledGame,
-                        onGithubReleaseUrlChange = onGithubReleaseUrlChange,
-                        onPullFromGithubClick = onPullFromGithubClick,
                         onExportResources = onExportResources,
                         onImportResources = onImportResources,
                         onExportDebugLogs = onExportDebugLogs
@@ -776,14 +797,28 @@ private fun TranslationPage(
     dropInPath: String,
     translationEnabled: Boolean,
     busy: Boolean,
+    message: String,
     hasDropInAccess: Boolean = true,
+    translationSources: List<TranslationSource>,
+    selectedTranslationSource: TranslationSource,
+    incrementalPatchState: IncrementalPatchUiState,
     onToggleTranslationEnabled: (Boolean) -> Unit,
+    onSelectTranslationSource: (String) -> Unit,
+    onAddTranslationSource: (name: String, url: String) -> String?,
+    onUpdateTranslationSource: (id: String, name: String, url: String) -> String?,
+    onDeleteTranslationSource: (String) -> Unit,
+    onPullFromGithubClick: () -> Unit,
+    onCheckIncrementalPatchClick: () -> Unit,
+    onApplyIncrementalPatchClick: (GitHubPackReleaseInfo) -> Unit,
     onManagePacksClick: () -> Unit = {},
     onImportArchiveClick: () -> Unit,
     onImportFolderClick: () -> Unit,
     onScanDropInAndRefreshClick: () -> Unit,
     onRequestDropInAccessClick: () -> Unit = {}
 ) {
+    var showSourceDialog by remember { mutableStateOf(false) }
+
+    val hasBasePack = cachedMeta != null || lastInstall != null
     val versionDisplay = when {
         lastInstall != null -> "v${lastInstall.version}（已激活）"
         cachedMeta != null -> "v${cachedMeta.version}（待游戏资源）"
@@ -795,16 +830,28 @@ private fun TranslationPage(
         else -> "0 个文件"
     }
 
-    PageColumn {
-        PageHeading(
-            index = "02",
-            title = "语言覆写",
-            subtitle = "管理汉化包、中文字体与运行时索引。"
-        )
-        SectionCard(
-            title = "语言覆盖",
-            badge = if (translationEnabled) "汉化开启" else "原版直连"
-        ) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        if (message.isNotBlank()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(top = 12.dp, bottom = 4.dp)
+            ) {
+                SystemMessage(message)
+            }
+        }
+        Box(modifier = Modifier.weight(1f)) {
+            PageColumn {
+                PageHeading(
+                    index = "02",
+                    title = "语言覆写",
+                    subtitle = "管理汉化源、增量更新、本地包与运行时索引。"
+                )
+                SectionCard(
+                    title = "语言覆盖",
+                    badge = if (translationEnabled) "汉化开启" else "原版直连"
+                ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -878,61 +925,539 @@ private fun TranslationPage(
                 }
             }
         }
-        SectionCard(
-            title = "汉化包管理与导入",
-            badge = "自由切换"
-        ) {
-            Button(
-                onClick = onManagePacksClick,
-                enabled = !busy,
-                shape = ControlShape,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("📑 切换 / 管理汉化包")
-            }
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                OutlinedButton(
-                    onClick = onImportArchiveClick,
-                    enabled = !busy,
-                    shape = ControlShape,
-                    modifier = Modifier.weight(1f)
+                SectionCard(
+                    title = "在线汉化源",
+                    badge = selectedTranslationSource.name
                 ) {
-                    Text("导入 .zip / .7z")
+                    Surface(
+                        onClick = { showSourceDialog = true },
+                        enabled = !busy,
+                        shape = ControlShape,
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                        border = BorderStroke(
+                            1.dp,
+                            MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = selectedTranslationSource.name,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = summarizeGitHubRepo(selectedTranslationSource.releaseUrl),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "选择 / 添加 ›",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                    if (selectedTranslationSource.kind == TranslationSourceKind.MEOWPHISTO) {
+                        Text(
+                            text = "该源同步发布全量包与增量包：此处仅下载完整全量包并全部覆盖；轻量增量尝鲜请直接使用下方增量更新。",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    } else {
+                        Text(
+                            text = "点击上方可切换内置汉化源或添加自定义 GitHub 仓库源（下载全量包会自动排除增量补丁）。",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    Button(
+                        onClick = onPullFromGithubClick,
+                        enabled = !busy,
+                        shape = ControlShape,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("在线下载并更新全量汉化")
+                    }
                 }
-                OutlinedButton(
-                    onClick = onImportFolderClick,
-                    enabled = !busy,
-                    shape = ControlShape,
-                    modifier = Modifier.weight(1f)
+
+                val patchBadge = when (incrementalPatchState) {
+                    is IncrementalPatchUiState.Checking -> "检查中"
+                    is IncrementalPatchUiState.Available -> incrementalPatchState.release.tagName
+                    is IncrementalPatchUiState.Error -> incrementalPatchState.lastRelease?.tagName ?: "MEOWPHISTO"
+                    is IncrementalPatchUiState.Idle -> "MEOWPHISTO"
+                }
+                SectionCard(
+                    title = "增量汉化更新",
+                    badge = patchBadge
                 ) {
-                    Text("导入文件夹")
+                    Text(
+                        text = "仅覆盖 MEOWPHISTO 最新增量补丁内变动的 JSON 与版本信息，保留原底包其余文件与字体；后续导入任何全量包仍可完整覆盖。",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    when (incrementalPatchState) {
+                        is IncrementalPatchUiState.Idle -> {
+                            Text(
+                                text = "尚未拉取最新增量补丁信息，点击下方「刷新检查」查看最新 Release 说明。",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+
+                        is IncrementalPatchUiState.Checking -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Text(
+                                    text = "正在检查 MEOWPHISTO 最新增量补丁...",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
+
+                        is IncrementalPatchUiState.Available -> {
+                            IncrementalReleaseBox(release = incrementalPatchState.release)
+                        }
+
+                        is IncrementalPatchUiState.Error -> {
+                            if (incrementalPatchState.lastRelease != null) {
+                                IncrementalReleaseBox(release = incrementalPatchState.lastRelease)
+                            }
+                            InfoStrip(incrementalPatchState.message)
+                        }
+                    }
+
+                    val activeRelease = when (incrementalPatchState) {
+                        is IncrementalPatchUiState.Available -> incrementalPatchState.release
+                        is IncrementalPatchUiState.Error -> incrementalPatchState.lastRelease
+                        else -> null
+                    }
+                    if (!hasBasePack) {
+                        InfoStrip("尚未检测到全量汉化底包，请先通过上方在线源或本地导入全量汉化后再叠加增量补丁。")
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Button(
+                            onClick = {
+                                if (activeRelease != null) {
+                                    onApplyIncrementalPatchClick(activeRelease)
+                                }
+                            },
+                            enabled = !busy && hasBasePack && activeRelease != null &&
+                                incrementalPatchState !is IncrementalPatchUiState.Checking,
+                            shape = ControlShape,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("下载并叠加增量")
+                        }
+                        OutlinedButton(
+                            onClick = onCheckIncrementalPatchClick,
+                            enabled = !busy && incrementalPatchState !is IncrementalPatchUiState.Checking,
+                            shape = ControlShape
+                        ) {
+                            Text("刷新")
+                        }
+                    }
                 }
-            }
-            OutlinedButton(
-                onClick = onScanDropInAndRefreshClick,
-                enabled = !busy,
-                shape = ControlShape,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("扫描热投递专区并对齐")
+
+                SectionCard(
+                    title = "汉化包管理与导入",
+                    badge = "自由切换"
+                ) {
+                    Button(
+                        onClick = onManagePacksClick,
+                        enabled = !busy,
+                        shape = ControlShape,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("📑 切换 / 管理汉化包")
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedButton(
+                            onClick = onImportArchiveClick,
+                            enabled = !busy,
+                            shape = ControlShape,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("导入 .zip / .7z")
+                        }
+                        OutlinedButton(
+                            onClick = onImportFolderClick,
+                            enabled = !busy,
+                            shape = ControlShape,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("导入文件夹")
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onScanDropInAndRefreshClick,
+                        enabled = !busy,
+                        shape = ControlShape,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("扫描热投递专区并对齐")
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
             }
         }
-        Spacer(modifier = Modifier.height(4.dp))
+    }
+
+    if (showSourceDialog) {
+        TranslationSourceManageDialog(
+            sources = translationSources,
+            selectedSource = selectedTranslationSource,
+            onDismiss = { showSourceDialog = false },
+            onSelect = { id ->
+                onSelectTranslationSource(id)
+                showSourceDialog = false
+            },
+            onAdd = onAddTranslationSource,
+            onUpdate = onUpdateTranslationSource,
+            onDelete = onDeleteTranslationSource
+        )
+    }
+}
+
+@Composable
+private fun IncrementalReleaseBox(release: GitHubPackReleaseInfo) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Surface(
+            shape = ControlShape,
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+            border = BorderStroke(
+                1.dp,
+                MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+            ),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = release.releaseName,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.weight(1f)
+                    )
+                    release.sizeBytes?.let { bytes ->
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = formatPatchSize(bytes),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+                Text(
+                    text = "文件：${release.assetName}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        ReleaseNotesMarkdownBox(markdown = release.releaseNotes)
+    }
+}
+
+@Composable
+private fun TranslationSourceManageDialog(
+    sources: List<TranslationSource>,
+    selectedSource: TranslationSource,
+    onDismiss: () -> Unit,
+    onSelect: (String) -> Unit,
+    onAdd: (name: String, url: String) -> String?,
+    onUpdate: (id: String, name: String, url: String) -> String?,
+    onDelete: (String) -> Unit
+) {
+    var editingMode by remember { mutableStateOf(false) }
+    var editingSourceId by remember { mutableStateOf<String?>(null) }
+    var nameInput by remember { mutableStateOf("") }
+    var urlInput by remember { mutableStateOf("") }
+    var formError by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        shape = PanelShape,
+        title = {
+            Text(
+                text = when {
+                    editingMode && editingSourceId == null -> "添加自定义汉化源"
+                    editingMode -> "编辑汉化源"
+                    else -> "选择 / 管理在线汉化源"
+                },
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (editingMode) {
+                    Text(
+                        text = "请输入便于区分的自定义名称及公开 GitHub 仓库或 Releases 链接。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = nameInput,
+                        onValueChange = {
+                            nameInput = it
+                            formError = null
+                        },
+                        label = { Text("汉化源名称") },
+                        placeholder = { Text("例如：XX 汉化组") },
+                        singleLine = true,
+                        shape = ControlShape,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = urlInput,
+                        onValueChange = {
+                            urlInput = it
+                            formError = null
+                        },
+                        label = { Text("GitHub 仓库 / Releases 地址") },
+                        placeholder = { Text("https://github.com/owner/repo/releases") },
+                        singleLine = true,
+                        shape = ControlShape,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (!formError.isNullOrBlank()) {
+                        Text(
+                            text = formError.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                } else {
+                    sources.forEach { source ->
+                        val isSelected = source.id == selectedSource.id
+                        Surface(
+                            onClick = { onSelect(source.id) },
+                            shape = ControlShape,
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                            },
+                            border = BorderStroke(
+                                width = if (isSelected) 1.5.dp else 1.dp,
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                                }
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = source.name,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isSelected) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text(
+                                        text = when {
+                                            isSelected -> "● 当前使用"
+                                            source.builtIn -> "内置"
+                                            else -> "自定义"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isSelected) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
+                                Text(
+                                    text = summarizeGitHubRepo(source.releaseUrl),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (source.kind == TranslationSourceKind.MEOWPHISTO) {
+                                    Text(
+                                        text = "区分全量包与增量包（选择此源可下载完整全量包）",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                if (!source.builtIn) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.End,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        TextButton(
+                                            onClick = {
+                                                editingSourceId = source.id
+                                                nameInput = source.name
+                                                urlInput = source.releaseUrl
+                                                formError = null
+                                                editingMode = true
+                                            }
+                                        ) {
+                                            Text("编辑")
+                                        }
+                                        TextButton(
+                                            onClick = { onDelete(source.id) }
+                                        ) {
+                                            Text("删除", color = MaterialTheme.colorScheme.error)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            editingSourceId = null
+                            nameInput = ""
+                            urlInput = ""
+                            formError = null
+                            editingMode = true
+                        },
+                        shape = ControlShape,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("+ 添加自定义汉化源")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (editingMode) {
+                Button(
+                    onClick = {
+                        val err = if (editingSourceId == null) {
+                            onAdd(nameInput, urlInput)
+                        } else {
+                            onUpdate(editingSourceId!!, nameInput, urlInput)
+                        }
+                        if (err != null) {
+                            formError = err
+                        } else {
+                            editingMode = false
+                            editingSourceId = null
+                            formError = null
+                        }
+                    },
+                    shape = ControlShape
+                ) {
+                    Text("保存")
+                }
+            } else {
+                TextButton(onClick = onDismiss) {
+                    Text("关闭")
+                }
+            }
+        },
+        dismissButton = {
+            if (editingMode) {
+                TextButton(
+                    onClick = {
+                        editingMode = false
+                        editingSourceId = null
+                        formError = null
+                    }
+                ) {
+                    Text("返回列表")
+                }
+            }
+        }
+    )
+}
+
+private fun summarizeGitHubRepo(url: String): String {
+    val trimmed = url.trim()
+    return trimmed
+        .removePrefix("https://")
+        .removePrefix("http://")
+        .removeSuffix("/releases")
+}
+
+private fun formatPatchSize(bytes: Long): String {
+    val safe = bytes.coerceAtLeast(0L)
+    return if (safe >= 1024L * 1024L) {
+        String.format(java.util.Locale.US, "%.2f MB", safe / (1024.0 * 1024.0))
+    } else {
+        String.format(java.util.Locale.US, "%.1f KB", safe / 1024.0)
     }
 }
 
 @Composable
 private fun MaintenancePage(
     containerStatus: ContainerStatus,
-    githubReleaseUrl: String,
     busy: Boolean,
     message: String,
     onSyncInstalledGame: () -> Unit,
-    onGithubReleaseUrlChange: (String) -> Unit,
-    onPullFromGithubClick: () -> Unit,
     onExportResources: () -> Unit,
     onImportResources: () -> Unit,
     onExportDebugLogs: () -> Unit
@@ -1002,27 +1527,6 @@ private fun MaintenancePage(
                 ) {
                     Text("迁入资源 ZIP")
                 }
-            }
-        }
-        SectionCard(
-            title = "汉化源连接",
-            badge = "可选"
-        ) {
-            OutlinedTextField(
-                value = githubReleaseUrl,
-                onValueChange = onGithubReleaseUrlChange,
-                label = { Text("GitHub Releases 地址") },
-                singleLine = true,
-                shape = ControlShape,
-                modifier = Modifier.fillMaxWidth()
-            )
-            OutlinedButton(
-                onClick = onPullFromGithubClick,
-                enabled = !busy,
-                shape = ControlShape,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("在线下载并更新汉化")
             }
         }
         SectionCard(

@@ -237,4 +237,123 @@ class GeminiLangPackImporterTest {
         assertTrue(delCandidateSuccess)
         assertFalse(dropInFile.exists())
     }
+
+    @Test
+    fun `incremental patch overlays changed and new json, replaces version info, preserves base files and font, and allows future full pack overwrite`() {
+        val root = tempFolder.newFolder("workspace_incremental").toPath()
+        val cacheRoot = root.resolve("translation-cache")
+        val localizeRoot = root.resolve("Localize")
+
+        // 准备官方日文源（含原有表与本周热更新增表）
+        fun writeJp(rel: String, content: String) {
+            val target = localizeRoot.resolve(rel)
+            Files.createDirectories(target.parent)
+            Files.write(target, content.toByteArray(Charsets.UTF_8))
+        }
+        writeJp("jp/JP_Skills.json", """{"dataList":[{"id":1,"name":"旧スキル"}]}""")
+        writeJp("jp/JP_UiSkin.json", """{"dataList":[{"id":10,"name":"旧スキン"},{"id":11,"name":"新スキン"}]}""")
+        writeJp("jp/JP_NewBoss.json", """{"dataList":[{"id":99,"name":"紅派ボス"}]}""")
+
+        val storage = ContainerWorkspaceStorage(localizeRoot)
+        val installer = ContainerPatchInstaller(cacheRoot, storage)
+        val importer = GeminiLangPackImporter(cacheRoot)
+
+        // 1. 先导入全量底包（含自定义字体与 2 个原有 JSON）
+        val baseZip = root.resolve("ThirdParty_zh-CN_v2026112601.zip").toFile()
+        ZipOutputStream(FileOutputStream(baseZip)).use { zos ->
+            fun add(entry: String, bytes: ByteArray) {
+                zos.putNextEntry(ZipEntry(entry))
+                zos.write(bytes)
+                zos.closeEntry()
+            }
+            add("Info/version.json", """{"version": 2026112601, "notice": "旧底包公告"}""".toByteArray())
+            add("Font/Context/ChineseFont.ttf", ByteArray(128 * 1024) { 0x33 })
+            add("Skills.json", """{"dataList":[{"id":1,"name":"原底包保留技能"}]}""".toByteArray())
+            add("UiSkin.json", """{"dataList":[{"id":10,"name":"旧皮肤译名"}]}""".toByteArray())
+        }
+        val baseResult = importer.importFromArchiveFile(baseZip, sourceLabel = "第三方全量底包")
+        val baseSummary = installer.activateRedirect(baseResult.extraction.outputDirectory, baseResult.extraction.manifest)
+        assertTrue(baseSummary.indexActivated)
+        assertEquals("2026112601", baseSummary.version)
+
+        // 2. 构造增量补丁包（文件名含 _Patch_）：覆盖 UiSkin.json、新增 NewBoss.json，并替换 Info/version.json
+        val patchZip = root.resolve("MEOWPHISTO_zh-CN_Patch_v2026120301.zip").toFile()
+        ZipOutputStream(FileOutputStream(patchZip)).use { zos ->
+            fun addText(entry: String, text: String) {
+                zos.putNextEntry(ZipEntry(entry))
+                zos.write(text.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            addText("MEOWPHISTO/Info/version.json", """{"version": 2026120301, "notice": "增量更新公告 1203"}""")
+            addText("MEOWPHISTO/UiSkin.json", """{"dataList":[{"id":10,"name":"新皮肤旧条目"},{"id":11,"name":"图式构筑通行证皮肤"}]}""")
+            addText("MEOWPHISTO/NewBoss.json", """{"dataList":[{"id":99,"name":"红派 品牌总监"}]}""")
+        }
+
+        // 手动通过本地导入入口导入 _Patch_ 包也应自动防手滑走增量合并
+        val merged = importer.importFromArchiveFile(patchZip, sourceLabel = "本地压缩包")
+        assertTrue(merged.isIncrementalMerge)
+        assertEquals(2, merged.mergedJsonCount)
+        assertEquals("2026112601", merged.previousVersion)
+        assertEquals("2026120301", merged.version)
+        assertEquals("增量更新公告 1203", merged.notice)
+        // 原底包自定义字体必须保留
+        assertEquals("Font/Context/ChineseFont.ttf", merged.customFontName)
+        assertTrue(cacheRoot.resolve("runtime-font/CustomChineseFont.ttf").isRegularFile())
+        // 合并后底包共 3 个 JSON（保留了未改动的 Skills.json + 覆盖了 UiSkin.json + 新增了 NewBoss.json）
+        assertEquals(3, merged.extraction.manifest.extractedFileCount)
+        assertTrue(merged.extraction.outputDirectory.resolve("files/en/EN_Skills.json").isRegularFile())
+        assertTrue(
+            String(Files.readAllBytes(merged.extraction.outputDirectory.resolve("files/en/EN_Skills.json")), Charsets.UTF_8)
+                .contains("原底包保留技能")
+        )
+        assertTrue(
+            String(Files.readAllBytes(merged.extraction.outputDirectory.resolve("files/en/EN_UiSkin.json")), Charsets.UTF_8)
+                .contains("图式构筑通行证皮肤")
+        )
+        // 旧目录已原子重命名为新版本号，且 pinned_patch.name 已同步
+        assertFalse(cacheRoot.resolve("patch-cache/2026112601").toFile().exists())
+        assertEquals("2026120301", installer.pinnedPatchVersion())
+
+        val mergedSummary = installer.activateRedirect(merged.extraction.outputDirectory, merged.extraction.manifest)
+        assertTrue(mergedSummary.indexActivated)
+        assertEquals("2026120301", mergedSummary.version)
+        assertEquals(3, mergedSummary.availableSourceFiles)
+        assertEquals("增量更新公告 1203", installer.latestCachedPatchMetadata()?.notice)
+
+        // 3. 两天后用户导入第三方最新全量包（v2026120501），应完整覆盖不受旧增量影响
+        val newFullZip = root.resolve("ThirdParty_zh-CN_v2026120501.zip").toFile()
+        ZipOutputStream(FileOutputStream(newFullZip)).use { zos ->
+            fun addText(entry: String, text: String) {
+                zos.putNextEntry(ZipEntry(entry))
+                zos.write(text.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            addText("Info/version.json", """{"version": 2026120501, "notice": "第三方全新全量包"}""")
+            addText("Skills.json", """{"dataList":[{"id":1,"name":"第三方新版技能"}]}""")
+            addText("UiSkin.json", """{"dataList":[{"id":10,"name":"第三方新版皮肤"},{"id":11,"name":"第三方新版通行证皮肤"}]}""")
+            addText("NewBoss.json", """{"dataList":[{"id":99,"name":"第三方新版总监"}]}""")
+        }
+        val newFull = importer.importFromArchiveFile(newFullZip, sourceLabel = "第三方全量包")
+        assertFalse(newFull.isIncrementalMerge)
+        val newFullSummary = installer.activateRedirect(newFull.extraction.outputDirectory, newFull.extraction.manifest)
+        assertTrue(newFullSummary.indexActivated)
+        assertEquals("2026120501", newFullSummary.version)
+        assertEquals("第三方全新全量包", installer.latestCachedPatchMetadata()?.notice)
+    }
+
+    @Test(expected = ArchiveValidationException::class)
+    fun `rejects _Patch_ archive when no base pack is installed yet`() {
+        val root = tempFolder.newFolder("workspace_patch_no_base").toPath()
+        val cacheRoot = root.resolve("translation-cache")
+        val importer = GeminiLangPackImporter(cacheRoot)
+
+        val patchZip = root.resolve("MEOWPHISTO_zh-CN_Patch_v2026120301.zip").toFile()
+        ZipOutputStream(FileOutputStream(patchZip)).use { zos ->
+            zos.putNextEntry(ZipEntry("UiSkin.json"))
+            zos.write("""{"dataList":[{"id":1,"name":"测试"}]}""".toByteArray())
+            zos.closeEntry()
+        }
+
+        importer.importFromArchiveFile(patchZip)
+    }
 }

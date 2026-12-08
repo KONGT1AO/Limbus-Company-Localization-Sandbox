@@ -86,6 +86,27 @@ internal class TranslationIndexCompiler {
     private data class FallbackScore(var records: Int = 0, var priority: Int = 0)
 
     /**
+     * 老技能裸中文关键词还原规则。
+     *
+     * 当 `keywordId` 为空时，表示该中文词在同级状态词典中存在多义 ID，仅用于最长匹配占位保护，
+     * 防止较短后缀词误切较长状态名（例如防止 `加速 ` 误切 `超精密时间加速 `）。
+     */
+    private data class LegacyKeywordRule(
+        val zhName: String,
+        val keywordId: String?,
+        val bracketToken: String?,
+        val jpNames: Set<String>
+    )
+
+    /** 记录单个 `keywordId` 在状态词典中的层级与日中名称票数。 */
+    private data class BufKeywordAggregate(
+        val keywordId: String,
+        var tier: Int,
+        val jpNames: MutableSet<String> = linkedSetOf(),
+        val zhCounts: MutableMap<String, Int> = linkedMapOf()
+    )
+
+    /**
      * 添加一条通过字段与编码质量校验的配对记录。
      *
      * @param record 待验证的日中显示文本记录。
@@ -130,7 +151,6 @@ internal class TranslationIndexCompiler {
                 TranslationIndexRecord::keywordId
             )
         )
-        val bySource = sorted.groupBy(TranslationIndexRecord::source)
         val unique = linkedMapOf<String, String>()
         val terms = linkedMapOf<String, String>()
         val fallback = linkedMapOf<String, String>()
@@ -140,22 +160,6 @@ internal class TranslationIndexCompiler {
         val keywordNames = linkedMapOf<String, String>()
         var conflicts = 0
         var dominantEntries = 0
-        sorted.mapNotNull { record ->
-            record.contextKey()?.let { key -> key to record }
-        }.groupBy({ it.first }, { it.second }).toSortedMap().forEach { (key, occurrences) ->
-            val translations = occurrences.groupingBy(TranslationIndexRecord::translation).eachCount()
-            resolveTranslation(translations)?.let { translation ->
-                context[key] = translation
-            }
-        }
-        sorted.mapNotNull { record ->
-            record.battleHintKey()?.let { key -> key to record }
-        }.groupBy({ it.first }, { it.second }).toSortedMap().forEach { (key, occurrences) ->
-            val translations = occurrences.groupingBy(TranslationIndexRecord::translation).eachCount()
-            resolveTranslation(translations)?.let { translation ->
-                battleHint[key] = translation
-            }
-        }
         sorted.filter { it.keywordId != null && it.field == "name" }
             .groupBy { it.keywordId!! }
             .toSortedMap()
@@ -181,6 +185,44 @@ internal class TranslationIndexCompiler {
                     }
                 }
             }
+        val legacyKeywordBuckets = buildLegacyKeywordRules(sorted)
+        val effectiveRecords = if (legacyKeywordBuckets.isEmpty()) {
+            sorted
+        } else {
+            sorted.map { record ->
+                if (isLegacyKeywordRestoreTarget(record.path, record.field)) {
+                    val restored = restoreLegacyKeywords(
+                        record.source,
+                        record.translation,
+                        legacyKeywordBuckets
+                    )
+                    if (restored != record.translation) {
+                        record.copy(translation = restored)
+                    } else {
+                        record
+                    }
+                } else {
+                    record
+                }
+            }
+        }
+        val bySource = effectiveRecords.groupBy(TranslationIndexRecord::source)
+        effectiveRecords.mapNotNull { record ->
+            record.contextKey()?.let { key -> key to record }
+        }.groupBy({ it.first }, { it.second }).toSortedMap().forEach { (key, occurrences) ->
+            val translations = occurrences.groupingBy(TranslationIndexRecord::translation).eachCount()
+            resolveTranslation(translations)?.let { translation ->
+                context[key] = translation
+            }
+        }
+        sorted.mapNotNull { record ->
+            record.battleHintKey()?.let { key -> key to record }
+        }.groupBy({ it.first }, { it.second }).toSortedMap().forEach { (key, occurrences) ->
+            val translations = occurrences.groupingBy(TranslationIndexRecord::translation).eachCount()
+            resolveTranslation(translations)?.let { translation ->
+                battleHint[key] = translation
+            }
+        }
         bySource.toSortedMap().forEach { (source, occurrences) ->
             val authoritative = occurrences.filter(::isCanonicalTerm)
             val candidates = authoritative.ifEmpty { occurrences }
@@ -339,6 +381,223 @@ internal class TranslationIndexCompiler {
     private fun isCanonicalTerm(record: TranslationIndexRecord): Boolean =
         TranslationTextPolicy.isTermField(record.field) &&
             termSourcePriority(record.path) == CANONICAL_GLOSSARY_PRIORITY
+
+    /**
+     * 从状态词典（仅 `Bufs*.json`）构建老技能裸关键词还原规则，按首字符分桶并按词长降序排列。
+     *
+     * 排除 `BattleKeywords*.json`，避免「暴怒」「群体攻击」等非状态通用词误替换为关键词占位符；
+     * 主表 `Bufs.json`（层级 2）优先于章节表 `Bufs-*.json`（层级 1），同最高层级若存在多个不同
+     * `keywordId` 映射到同一中文名则仅保留为占位保护项，防止较短后缀词误切较长状态名。
+     */
+    private fun buildLegacyKeywordRules(
+        sortedRecords: List<TranslationIndexRecord>
+    ): Map<Char, List<LegacyKeywordRule>> {
+        val aggregates = linkedMapOf<String, BufKeywordAggregate>()
+        sortedRecords.forEach { record ->
+            val keywordId = record.keywordId ?: return@forEach
+            if (record.field != "name") return@forEach
+            val tier = bufGlossaryTier(record.path)
+            if (tier <= 0) return@forEach
+            val cleanZh = RICH_TEXT_TAG.replace(record.translation, "").trim()
+            if (!isSafeLegacyKeywordName(cleanZh)) return@forEach
+            val aggregate = aggregates.getOrPut(keywordId) {
+                BufKeywordAggregate(keywordId = keywordId, tier = tier)
+            }
+            if (tier > aggregate.tier) aggregate.tier = tier
+            aggregate.zhCounts[cleanZh] = (aggregate.zhCounts[cleanZh] ?: 0) + 1
+            val cleanJp = RICH_TEXT_TAG.replace(record.source, "").trim()
+            if (cleanJp.isNotEmpty()) {
+                aggregate.jpNames += cleanJp
+                val compactJp = cleanJp.filterNot(Char::isWhitespace)
+                if (compactJp.isNotEmpty() && compactJp != cleanJp) {
+                    aggregate.jpNames += compactJp
+                }
+            }
+        }
+        if (aggregates.isEmpty()) return emptyMap()
+
+        val byZhName = linkedMapOf<String, MutableList<BufKeywordAggregate>>()
+        aggregates.values.forEach { aggregate ->
+            val zhName = resolveTranslation(aggregate.zhCounts) ?: return@forEach
+            if (aggregate.jpNames.isEmpty()) return@forEach
+            byZhName.getOrPut(zhName) { mutableListOf() } += aggregate
+        }
+        if (byZhName.isEmpty()) return emptyMap()
+
+        val buckets = linkedMapOf<Char, MutableList<LegacyKeywordRule>>()
+        byZhName.forEach { (zhName, candidates) ->
+            val topTier = candidates.maxOf(BufKeywordAggregate::tier)
+            val topCandidates = candidates.filter { it.tier == topTier }
+            val rule = if (topCandidates.size == 1) {
+                val winner = topCandidates.single()
+                LegacyKeywordRule(
+                    zhName = zhName,
+                    keywordId = winner.keywordId,
+                    bracketToken = "[${winner.keywordId}]",
+                    jpNames = winner.jpNames.toSet()
+                )
+            } else {
+                // 同级多 ID 歧义项不自动还原，但保留占位项阻止短词后缀误切。
+                LegacyKeywordRule(
+                    zhName = zhName,
+                    keywordId = null,
+                    bracketToken = null,
+                    jpNames = emptySet()
+                )
+            }
+            buckets.getOrPut(zhName.first()) { mutableListOf() } += rule
+        }
+        return buckets.mapValues { (_, list) ->
+            list.sortedWith(
+                compareByDescending<LegacyKeywordRule> { it.zhName.length }
+                    .thenBy { it.zhName }
+            )
+        }
+    }
+
+    /**
+     * 将旧版技能/被动/饰品/恐慌说明中以半角空格定界的裸中文关键词还原为游戏原生 `[KeywordID]`。
+     *
+     * 仅替换位于 `<...>`、`<link>...</link>`、`<noparse>...</noparse>` 与 `[...]` 之外、
+     * 紧跟半角空格 `' '` 且在同条日文原文中存在 `[KeywordID]` 或对应日文名称佐证的词条，
+     * 并将该尾随定界空格一并吸收，保持排版与新版官方占位符一致。
+     */
+    private fun restoreLegacyKeywords(
+        source: String,
+        translation: String,
+        buckets: Map<Char, List<LegacyKeywordRule>>
+    ): String {
+        if (' ' !in translation) return translation
+        val compactSource by lazy(LazyThreadSafetyMode.NONE) {
+            source.filterNot(Char::isWhitespace)
+        }
+        var builder: StringBuilder? = null
+        var lastCopied = 0
+        var index = 0
+        val length = translation.length
+        while (index < length) {
+            val ch = translation[index]
+            if (ch == '[') {
+                val close = translation.indexOf(']', index + 1)
+                if (close > index) {
+                    index = close + 1
+                    continue
+                }
+            } else if (ch == '<') {
+                val skipEnd = skipRichTextTagOrProtectedBlock(translation, index)
+                if (skipEnd > index) {
+                    index = skipEnd
+                    continue
+                }
+            }
+            val rules = buckets[ch]
+            if (rules != null) {
+                val matched = rules.firstOrNull { rule ->
+                    val end = index + rule.zhName.length
+                    end < length &&
+                        translation[end] == ' ' &&
+                        translation.regionMatches(index, rule.zhName, 0, rule.zhName.length) &&
+                        hasSafeAsciiBoundaries(translation, index, rule.zhName)
+                }
+                if (matched != null) {
+                    val tokenEnd = index + matched.zhName.length + 1 // 含尾随定界半角空格
+                    if (matched.bracketToken != null &&
+                        sourceConfirmsKeyword(source, compactSource, matched)
+                    ) {
+                        val out = builder ?: StringBuilder(length + 32).also { builder = it }
+                        out.append(translation, lastCopied, index)
+                        out.append(matched.bracketToken)
+                        lastCopied = tokenEnd
+                    }
+                    // 无论命中正式还原还是歧义长词占位，都跳过完整词长避免后缀误切。
+                    index = tokenEnd
+                    continue
+                }
+            }
+            index += 1
+        }
+        val out = builder ?: return translation
+        out.append(translation, lastCopied, length)
+        return out.toString()
+    }
+
+    private fun sourceConfirmsKeyword(
+        source: String,
+        compactSource: String,
+        rule: LegacyKeywordRule
+    ): Boolean {
+        val bracketToken = rule.bracketToken ?: return false
+        if (source.contains(bracketToken)) return true
+        return rule.jpNames.any { jp -> source.contains(jp) || compactSource.contains(jp) }
+    }
+
+    /** 跳过富文本控制标签；遇 `<link>` 或 `<noparse>` 时跳过整块以免破坏已有链接或字面文本。 */
+    private fun skipRichTextTagOrProtectedBlock(text: String, start: Int): Int {
+        val close = text.indexOf('>', start + 1)
+        if (close < 0) return start
+        val tagName = text.substring(start + 1, close)
+            .substringBefore('=')
+            .substringBefore(' ')
+            .lowercase()
+        if (tagName == "link") {
+            val linkEnd = text.indexOf("</link>", close + 1, ignoreCase = true)
+            if (linkEnd >= 0) return linkEnd + "</link>".length
+        } else if (tagName == "noparse") {
+            val noparseEnd = text.indexOf("</noparse>", close + 1, ignoreCase = true)
+            if (noparseEnd >= 0) return noparseEnd + "</noparse>".length
+        }
+        return close + 1
+    }
+
+    /** 纯/含 ASCII 边界的关键词不能在英文单词或数字串中间截断匹配。 */
+    private fun hasSafeAsciiBoundaries(
+        text: String,
+        start: Int,
+        zhName: String
+    ): Boolean {
+        if (zhName.first().isAsciiLetterOrDigit() && start > 0 &&
+            text[start - 1].isAsciiLetterOrDigit()
+        ) {
+            return false
+        }
+        // end 处已固定为空格，此处只需校验起点边界。
+        return true
+    }
+
+    private fun Char.isAsciiLetterOrDigit(): Boolean =
+        this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'
+
+    /** 返回状态词典层级：`bufs.json` 为 2，其他 `bufs*.json` 为 1，其余非状态词典返回 0。 */
+    private fun bufGlossaryTier(path: String): Int {
+        val fileName = normalizedResourceFileName(path)
+        return when {
+            fileName == "bufs.json" -> 2
+            fileName.startsWith("bufs") -> 1
+            else -> 0
+        }
+    }
+
+    private fun isSafeLegacyKeywordName(value: String): Boolean =
+        value.codePointCount(0, value.length) >= 2 &&
+            value.none { ch ->
+                ch == '[' || ch == ']' || ch == '<' || ch == '>' || ch == '\n' || ch == '\r'
+            }
+
+    /** 仅对官方原生支持 `[KeywordID]` 占位符的表与说明字段执行老关键词还原。 */
+    private fun isLegacyKeywordRestoreTarget(path: String, field: String): Boolean {
+        if (field !in LEGACY_KEYWORD_RESTORE_FIELDS) return false
+        val fileName = normalizedResourceFileName(path)
+        if (fileName.startsWith("egogiftcategory")) return false
+        return LEGACY_KEYWORD_RESTORE_FILE_PREFIXES.any { prefix -> fileName.startsWith(prefix) }
+    }
+
+    private fun normalizedResourceFileName(path: String): String =
+        path.replace('\\', '/')
+            .substringAfterLast('/')
+            .lowercase()
+            .removePrefix("jp_")
+            .removePrefix("en_")
+            .removePrefix("kr_")
 
     private fun normalizedTerms(
         source: String,
@@ -525,6 +784,12 @@ internal class TranslationIndexCompiler {
         private val BATTLE_HINT_ID = Regex("\\[id=(-?\\d+)]")
         private val CLAUSE_DELIMITERS = setOf('、', '，', ',', '：', ':')
         private val CONDITION_SUFFIXES = setOf("時", "前", "後", "場合", "際")
+        private val LEGACY_KEYWORD_RESTORE_FILE_PREFIXES = setOf(
+            "skills", "passive", "egogift", "panicinfo"
+        )
+        private val LEGACY_KEYWORD_RESTORE_FIELDS = setOf(
+            "desc", "simpleDesc", "summary", "lowMoraleDescription", "panicDescription"
+        )
         private const val CANONICAL_GLOSSARY_PRIORITY = 3
     }
 }
@@ -699,7 +964,7 @@ internal class TranslationIndexStore(private val root: Path) {
         /**
          * 索引布局或选择策略变化时递增，启动前可据此强制重建旧缓存。
          */
-        internal const val COMPILER_VERSION = "keyword-rich-text-v3"
+        internal const val COMPILER_VERSION = "keyword-rich-text-v4"
         private val INDEX_MAGIC = byteArrayOf('L'.code.toByte(), 'Z'.code.toByte(), 'T'.code.toByte(), 'I'.code.toByte(), '1'.code.toByte(), 0)
     }
 }

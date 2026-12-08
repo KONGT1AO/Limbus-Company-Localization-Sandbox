@@ -40,9 +40,9 @@
         android:allowBackup="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
-        android:icon="@drawable/app_icon_default_pwie"
+        android:icon="@drawable/app_icon_default_xicun"
         android:label="@string/app_name"
-        android:roundIcon="@drawable/app_icon_default_pwie"
+        android:roundIcon="@drawable/app_icon_default_xicun"
         android:supportsRtl="true"
         android:theme="@style/Theme.LimbusZhCN"
         tools:targetApi="31">
@@ -72,9 +72,24 @@
             android:name=".MainActivityAliasDefault"
             android:enabled="true"
             android:exported="true"
-            android:icon="@drawable/app_icon_default_pwie"
+            android:icon="@drawable/app_icon_default_xicun"
             android:label="@string/app_name"
-            android:roundIcon="@drawable/app_icon_default_pwie"
+            android:roundIcon="@drawable/app_icon_default_xicun"
+            android:targetActivity=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+
+        <activity-alias
+            android:name=".MainActivityAliasPwie"
+            android:enabled="false"
+            android:exported="true"
+            android:icon="@drawable/app_icon_pwie"
+            android:label="@string/app_name"
+            android:roundIcon="@drawable/app_icon_pwie"
             android:targetActivity=".MainActivity">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

@@ -91,10 +91,17 @@ import com.example.limbuszhcn.gamefs.GameResourceTransfer
 import com.example.limbuszhcn.gamefs.PatchInstallSummary
 import com.example.limbuszhcn.ui.theme.LimbusZhCNTheme
 import com.example.limbuszhcn.update.GeminiLangPackImporter
+import com.example.limbuszhcn.update.GitHubPackAssetMode
+import com.example.limbuszhcn.update.GitHubPackReleaseInfo
+import com.example.limbuszhcn.update.IncrementalPatchUiState
 import com.example.limbuszhcn.update.LauncherSelfUpdateManager
 import com.example.limbuszhcn.update.LauncherSelfUpdatePolicy
 import com.example.limbuszhcn.update.LauncherUpdateRelease
 import com.example.limbuszhcn.update.LauncherUpdateState
+import com.example.limbuszhcn.update.MultiSourceGitHubClient
+import com.example.limbuszhcn.update.TranslationSource
+import com.example.limbuszhcn.update.TranslationSourceKind
+import com.example.limbuszhcn.update.TranslationSourceStore
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -130,6 +137,10 @@ class MainActivity : ComponentActivity() {
             getSharedPreferences("limbus_settings", MODE_PRIVATE)
         )
     }
+    private val translationSourceStore by lazy {
+        TranslationSourceStore(getSharedPreferences("limbus_settings", MODE_PRIVATE))
+    }
+    private val multiSourceGitHubClient by lazy { MultiSourceGitHubClient() }
 
     @Volatile
     private var pendingGameRestartForNewIndex: Boolean = false
@@ -240,8 +251,17 @@ class MainActivity : ComponentActivity() {
             var compatibilityReport by remember {
                 mutableStateOf(runCatching { deviceCompatibility.report() }.getOrElse { DeviceCompatibility(applicationContext).report() })
             }
-            var githubReleaseUrl by remember {
-                mutableStateOf(preferences.nonBlankString(KEY_GITHUB_RELEASE_URL, DEFAULT_GITHUB_RELEASE_URL))
+            var translationSources by remember {
+                mutableStateOf(translationSourceStore.loadSources())
+            }
+            var selectedTranslationSource by remember {
+                mutableStateOf(translationSourceStore.selectedSource())
+            }
+            var incrementalPatchState by remember {
+                mutableStateOf<IncrementalPatchUiState>(IncrementalPatchUiState.Idle)
+            }
+            var latestIncrementalRelease by remember {
+                mutableStateOf<GitHubPackReleaseInfo?>(null)
             }
             var busy by remember { mutableStateOf(false) }
             var busyMessage by remember { mutableStateOf("正在准备容器与汉化环境...") }
@@ -367,6 +387,47 @@ class MainActivity : ComponentActivity() {
                 }.start()
             }
 
+            fun checkMeowphistoIncrementalPatch(silent: Boolean) {
+                if (incrementalPatchState is IncrementalPatchUiState.Checking) {
+                    return
+                }
+                if (!silent || latestIncrementalRelease == null) {
+                    incrementalPatchState = IncrementalPatchUiState.Checking
+                }
+                Thread {
+                    val result = runCatching {
+                        multiSourceGitHubClient.fetchLatestPackRelease(
+                            releaseUrl = TranslationSourceStore.MEOWPHISTO_RELEASES_URL,
+                            mode = GitHubPackAssetMode.INCREMENTAL_PATCH
+                        )
+                    }
+                    runOnUiThread {
+                        result.fold(
+                            onSuccess = { release ->
+                                MultiSourceGitHubClient.markAutoIncrementalCheckCompleted(preferences)
+                                latestIncrementalRelease = release
+                                incrementalPatchState = IncrementalPatchUiState.Available(release)
+                            },
+                            onFailure = { error ->
+                                PersistentDiagnosticLog.warn(
+                                    TAG,
+                                    "MEOWPHISTO incremental patch check failed silent=$silent",
+                                    error
+                                )
+                                incrementalPatchState = if (silent && latestIncrementalRelease != null) {
+                                    IncrementalPatchUiState.Available(latestIncrementalRelease!!)
+                                } else {
+                                    IncrementalPatchUiState.Error(
+                                        message = "获取增量补丁信息失败：${error.userMessage()}（请确认可访问 GitHub 后点击刷新）",
+                                        lastRelease = latestIncrementalRelease
+                                    )
+                                }
+                            }
+                        )
+                    }
+                }.start()
+            }
+
             LaunchedEffect(Unit) {
                 Thread {
                     runCatching {
@@ -376,6 +437,7 @@ class MainActivity : ComponentActivity() {
                 if (launcherUpdateManager.shouldRunAutoCheck()) {
                     checkLauncherUpdate(silent = true)
                 }
+                checkMeowphistoIncrementalPatch(silent = true)
             }
 
             fun syncUiSnapshots() {
@@ -479,6 +541,26 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            fun localImportResultMessage(
+                imported: GeminiLangPackImporter.LocalImportResult,
+                summary: PatchInstallSummary
+            ): String {
+                if (!imported.isIncrementalMerge) {
+                    return installResultMessage(summary, imported.sourceLabel)
+                }
+                val verStep = if (!imported.previousVersion.isNullOrBlank() && imported.previousVersion != imported.version) {
+                    "v${imported.previousVersion} → v${imported.version}"
+                } else {
+                    "v${imported.version}"
+                }
+                return when {
+                    summary.indexActivated ->
+                        "${imported.sourceLabel}已叠加 ${imported.mergedJsonCount} 个文件（$verStep），共 ${summary.availableSourceFiles}/${summary.candidateSourceFiles} 份资源生效；若游戏本体尚未热更，进游戏下载资源后重进即可完整生效"
+                    else ->
+                        "${imported.sourceLabel}已叠加 ${imported.mergedJsonCount} 个文件（$verStep）并写入缓存；待游戏资源就绪后将自动激活"
+                }
+            }
+
             val openArchiveLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.OpenDocument()
             ) { uri: Uri? ->
@@ -495,7 +577,9 @@ class MainActivity : ComponentActivity() {
                                 imported.extraction.outputDirectory,
                                 imported.extraction.manifest
                             )
-                            installResultMessage(summary, imported.sourceLabel)
+                            localImportResultMessage(imported, summary)
+                        } else if (imported.isIncrementalMerge) {
+                            "已叠加增量补丁（${imported.mergedJsonCount} 个文件）至 v${imported.version}（开启汉化开关后生效）"
                         } else {
                             "已导入汉化包 v${imported.version}（当前已关闭汉化开关，开启后生效）"
                         }
@@ -519,7 +603,9 @@ class MainActivity : ComponentActivity() {
                                 imported.extraction.outputDirectory,
                                 imported.extraction.manifest
                             )
-                            installResultMessage(summary, imported.sourceLabel)
+                            localImportResultMessage(imported, summary)
+                        } else if (imported.isIncrementalMerge) {
+                            "已从文件夹叠加增量补丁（${imported.mergedJsonCount} 个文件）至 v${imported.version}（开启汉化开关后生效）"
                         } else {
                             "已从文件夹导入汉化包 v${imported.version}（开启汉化开关后生效）"
                         }
@@ -781,7 +867,9 @@ class MainActivity : ComponentActivity() {
                     dropInPath = dropInDir.absolutePath,
                     translationEnabled = translationEnabled,
                     compatibilityReport = compatibilityReport,
-                    githubReleaseUrl = githubReleaseUrl,
+                    translationSources = translationSources,
+                    selectedTranslationSource = selectedTranslationSource,
+                    incrementalPatchState = incrementalPatchState,
                     busy = busy,
                     busyMessage = busyMessage,
                     gameRunning = gameRunning,
@@ -855,7 +943,7 @@ class MainActivity : ComponentActivity() {
                                             autoImported.extraction.outputDirectory,
                                             autoImported.extraction.manifest
                                         )
-                                        installResultMessage(summary, autoImported.sourceLabel)
+                                        localImportResultMessage(autoImported, summary)
                                     } else {
                                         "已从热投递目录导入 v${autoImported.version}"
                                     }
@@ -933,19 +1021,118 @@ class MainActivity : ComponentActivity() {
                             "$prepared；可点击下方按钮启动游戏"
                         }
                     },
-                    onGithubReleaseUrlChange = { githubReleaseUrl = it },
+                    onSelectTranslationSource = { sourceId ->
+                        runCatching {
+                            val selected = translationSourceStore.selectSource(sourceId)
+                            translationSources = translationSourceStore.loadSources()
+                            selectedTranslationSource = selected
+                            message = "已切换在线汉化源为「${selected.name}」"
+                        }.onFailure { error ->
+                            message = error.userMessage()
+                        }
+                    },
+                    onAddTranslationSource = { name, url ->
+                        runCatching {
+                            val added = translationSourceStore.addCustomSource(name, url)
+                            translationSources = translationSourceStore.loadSources()
+                            selectedTranslationSource = added
+                            message = "已添加并切换至汉化源「${added.name}」"
+                            null
+                        }.getOrElse { error ->
+                            error.userMessage()
+                        }
+                    },
+                    onUpdateTranslationSource = { id, name, url ->
+                        runCatching {
+                            val updated = translationSourceStore.updateCustomSource(id, name, url)
+                            translationSources = translationSourceStore.loadSources()
+                            selectedTranslationSource = translationSourceStore.selectedSource()
+                            message = "已更新汉化源「${updated.name}」"
+                            null
+                        }.getOrElse { error ->
+                            error.userMessage()
+                        }
+                    },
+                    onDeleteTranslationSource = { sourceId ->
+                        runCatching {
+                            val fallback = translationSourceStore.deleteCustomSource(sourceId)
+                            translationSources = translationSourceStore.loadSources()
+                            selectedTranslationSource = fallback
+                            message = "已删除自定义汉化源，当前使用「${fallback.name}」"
+                        }.onFailure { error ->
+                            message = error.userMessage()
+                        }
+                    },
                     onPullFromGithubClick = {
-                        runTask("正在从在线 Releases 下载并更新汉化...") {
-                            preferences.edit().putString(KEY_GITHUB_RELEASE_URL, githubReleaseUrl.trim()).apply()
-                            require(readContainerStatus().gameImported) { "请先点击一次启动或同步正版游戏以初始化容器" }
-                            val url = githubReleaseUrl.trim()
-                            require(url.isNotBlank()) { "请填写有效的 GitHub Releases 地址" }
-                            val summary = createInstaller().installFromGitHub(
-                                releaseUrl = url,
-                                downloadDirectory = dropInDir.toPath()
+                        val source = selectedTranslationSource
+                        runTask("正在从「${source.name}」下载并更新全量汉化...") {
+                            val installer = createInstaller()
+                            if (source.kind == TranslationSourceKind.ZERO_ASSOCIATION) {
+                                require(readContainerStatus().gameImported) { "请先点击一次启动或同步正版游戏以初始化容器" }
+                                val summary = installer.installFromGitHub(
+                                    releaseUrl = source.releaseUrl,
+                                    downloadDirectory = dropInDir.toPath()
+                                )
+                                pendingGameRestartForNewIndex = true
+                                installResultMessage(summary, source.name)
+                            } else {
+                                val release = multiSourceGitHubClient.fetchLatestPackRelease(
+                                    releaseUrl = source.releaseUrl,
+                                    mode = GitHubPackAssetMode.FULL
+                                )
+                                val downloaded = multiSourceGitHubClient.downloadAsset(
+                                    release = release,
+                                    destinationDirectory = translationCacheRoot.resolve("online-downloads")
+                                )
+                                val imported = geminiImporter.importFromArchiveFile(
+                                    archiveFile = downloaded.file.toFile(),
+                                    originalNameHint = release.assetName,
+                                    sourceLabel = "${source.name} 全量包",
+                                    allowIncrementalAutoMerge = false
+                                )
+                                pendingGameRestartForNewIndex = true
+                                if (translationEnabled) {
+                                    val summary = installer.activateRedirect(
+                                        imported.extraction.outputDirectory,
+                                        imported.extraction.manifest
+                                    )
+                                    installResultMessage(summary, "${source.name} 全量")
+                                } else {
+                                    "已从「${source.name}」下载全量汉化 v${imported.version}（开启汉化开关后生效）"
+                                }
+                            }
+                        }
+                    },
+                    onCheckIncrementalPatchClick = {
+                        checkMeowphistoIncrementalPatch(silent = false)
+                    },
+                    onApplyIncrementalPatchClick = { release ->
+                        runTask("正在下载并叠加 MEOWPHISTO 增量补丁 ${release.tagName}...") {
+                            val installer = createInstaller()
+                            val basePatchDir = installer.resolveActivePatchDirectory()
+                                ?: throw IllegalStateException("请先导入任意全量汉化底包后再叠加增量更新")
+                            val downloaded = multiSourceGitHubClient.downloadAsset(
+                                release = release,
+                                destinationDirectory = translationCacheRoot.resolve("incremental-downloads")
+                            )
+                            val merged = geminiImporter.applyIncrementalPatchArchive(
+                                archiveFile = downloaded.file.toFile(),
+                                basePatchDir = basePatchDir,
+                                originalNameHint = release.assetName,
+                                fallbackVersion = release.normalizedVersion,
+                                fallbackNotice = null,
+                                sourceLabel = "MEOWPHISTO 增量补丁 (${release.tagName})"
                             )
                             pendingGameRestartForNewIndex = true
-                            installResultMessage(summary, "在线下载汉化包")
+                            if (translationEnabled) {
+                                val summary = installer.activateRedirect(
+                                    merged.extraction.outputDirectory,
+                                    merged.extraction.manifest
+                                )
+                                localImportResultMessage(merged, summary)
+                            } else {
+                                "已叠加 MEOWPHISTO 增量补丁（${merged.mergedJsonCount} 个文件，版本更新至 v${merged.version}；开启汉化开关后生效）"
+                            }
                         }
                     },
                     screenOrientationMode = screenOrientationMode,
@@ -1247,7 +1434,8 @@ class MainActivity : ComponentActivity() {
                                                             } else {
                                                                 geminiImporter.importFromLocalDirectory(
                                                                     sourceDir = candidate.file.toPath(),
-                                                                    sourceLabel = "热投递文件夹 (${candidate.name})"
+                                                                    sourceLabel = "热投递文件夹 (${candidate.name})",
+                                                                    nameHint = candidate.name
                                                                 )
                                                             }
                                                             pendingGameRestartForNewIndex = true
@@ -1255,7 +1443,7 @@ class MainActivity : ComponentActivity() {
                                                                 imported.extraction.outputDirectory,
                                                                 imported.extraction.manifest
                                                             )
-                                                            installResultMessage(summary, imported.sourceLabel)
+                                                            localImportResultMessage(imported, summary)
                                                         }
                                                     }
                                                 }
@@ -2293,7 +2481,6 @@ private fun LimbusPeScreenPreview() {
                 isIgnoringBatteryOptimizations = true,
                 warnings = emptyList()
             ),
-            githubReleaseUrl = "https://github.com/LocalizeLimbusCompany/LocalizeLimbusCompany/releases",
             busy = false,
             busyMessage = "",
             gameRunning = false,
@@ -2309,7 +2496,6 @@ private fun LimbusPeScreenPreview() {
             onRequestBatteryOptimization = {},
             onOpenCompatibilitySettings = {},
             onSyncInstalledGame = {},
-            onGithubReleaseUrlChange = {},
             onPullFromGithubClick = {},
             onExportResources = {},
             onImportResources = {},

@@ -2543,6 +2543,328 @@ static bool limbus_signal_is_mapped(uintptr_t address) {
             reinterpret_cast<long>(&residency),
             0) == 0;
 }
+
+/*
+ * build 296：IL2CPP 运行时崩溃取证。
+ * v1.1.0 实机两次闪退均为 UnityMain 在 libil2cpp.so 运行时代码内读取 0x135 的 SIGSEGV，
+ * 而磁盘上的 libil2cpp 代码段被 AppSealing 加密、系统也未生成 tombstone，无法离线定位函数。
+ * 故障 PC 位于 libil2cpp 可执行映射时，在交给下游处理器前额外记录：
+ *   1) 运行时已解密的故障点前后指令；
+ *   2) 帧指针调用链（每帧换算为模块内偏移与文件偏移），前 4 帧附带返回点前的指令；
+ *   3) 汉化运行库最近几次文本替换。
+ * 全程只用栈缓冲与原始系统调用；每个进程最多记录 4 次。
+ */
+struct LimbusSignalMap {
+    uintptr_t start;
+    uintptr_t end;
+    uintptr_t file_offset;
+    char perms[5];
+    char name[64];
+};
+
+static volatile sig_atomic_t g_limbus_il2cpp_fault_records = 0;
+
+static uintptr_t limbus_signal_parse_map_hex(const char *text, size_t length, size_t *position) {
+    uintptr_t value = 0;
+    while (*position < length) {
+        char digit = text[*position];
+        unsigned digit_value;
+        if (digit >= '0' && digit <= '9') {
+            digit_value = static_cast<unsigned>(digit - '0');
+        } else if (digit >= 'a' && digit <= 'f') {
+            digit_value = static_cast<unsigned>(digit - 'a' + 10);
+        } else {
+            break;
+        }
+        value = (value << 4U) | digit_value;
+        (*position)++;
+    }
+    return value;
+}
+
+/** 解析一行 /proc/self/maps：start-end perms offset dev inode path，只保留路径的文件名部分。 */
+static bool limbus_signal_parse_map_line(const char *line, size_t length, LimbusSignalMap *out) {
+    size_t position = 0;
+    out->start = limbus_signal_parse_map_hex(line, length, &position);
+    if (position >= length || line[position] != '-') {
+        return false;
+    }
+    position++;
+    out->end = limbus_signal_parse_map_hex(line, length, &position);
+    if (position >= length || line[position] != ' ') {
+        return false;
+    }
+    position++;
+    for (size_t i = 0; i < 4; ++i) {
+        out->perms[i] = position < length ? line[position++] : '-';
+    }
+    out->perms[4] = '\0';
+    if (position >= length || line[position] != ' ') {
+        return false;
+    }
+    position++;
+    out->file_offset = limbus_signal_parse_map_hex(line, length, &position);
+    for (int field = 0; field < 2; ++field) {
+        while (position < length && line[position] == ' ') position++;
+        while (position < length && line[position] != ' ') position++;
+    }
+    while (position < length && line[position] == ' ') position++;
+    size_t base = position;
+    for (size_t i = position; i < length; ++i) {
+        if (line[i] == '/') {
+            base = i + 1;
+        }
+    }
+    size_t count = 0;
+    while (base < length && count + 1 < sizeof(out->name)) {
+        out->name[count++] = line[base++];
+    }
+    out->name[count] = '\0';
+    return true;
+}
+
+/** 在 /proc/self/maps 中查找包含 address 的映射。 */
+static bool limbus_signal_find_map(uintptr_t address, LimbusSignalMap *out) {
+    if (address == 0 || out == nullptr) {
+        return false;
+    }
+    static const char maps_path[] = "/proc/self/maps";
+    long fd = limbus_signal_raw_syscall4(
+            __NR_openat, AT_FDCWD, reinterpret_cast<long>(maps_path), O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) {
+        return false;
+    }
+    char read_buffer[512];
+    char line[512];
+    size_t line_length = 0;
+    bool line_overflow = false;
+    bool found = false;
+    while (!found) {
+        long count = limbus_signal_raw_syscall4(
+                __NR_read, fd, reinterpret_cast<long>(read_buffer), sizeof(read_buffer), 0);
+        if (count <= 0) {
+            break;
+        }
+        for (long i = 0; i < count && !found; ++i) {
+            char value = read_buffer[i];
+            if (value != '\n') {
+                if (line_length < sizeof(line)) {
+                    line[line_length++] = value;
+                } else {
+                    line_overflow = true;
+                }
+                continue;
+            }
+            if (!line_overflow && line_length > 0) {
+                LimbusSignalMap candidate = {};
+                if (limbus_signal_parse_map_line(line, line_length, &candidate)
+                        && address >= candidate.start && address < candidate.end) {
+                    *out = candidate;
+                    found = true;
+                }
+            }
+            line_length = 0;
+            line_overflow = false;
+        }
+    }
+    limbus_signal_raw_syscall4(__NR_close, fd, 0, 0, 0);
+    return found;
+}
+
+static bool limbus_signal_text_contains(const char *text, const char *needle) {
+    for (; text != nullptr && *text != '\0'; ++text) {
+        const char *a = text;
+        const char *b = needle;
+        while (*a != '\0' && *b != '\0' && *a == *b) {
+            ++a;
+            ++b;
+        }
+        if (*b == '\0') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** 追加 address 所在映射的「文件名+映射内偏移/file+文件偏移」。 */
+static char *limbus_signal_append_location(char *cursor, char *end, uintptr_t address,
+                                           LimbusSignalMap *resolved) {
+    LimbusSignalMap map = {};
+    if (!limbus_signal_find_map(address, &map)) {
+        cursor = limbus_signal_append_hex(cursor, end, address);
+        return limbus_signal_append_text(cursor, end, "(unmapped)");
+    }
+    if (resolved != nullptr) {
+        *resolved = map;
+    }
+    cursor = limbus_signal_append_text(cursor, end, map.name[0] != '\0' ? map.name : "<anon>");
+    cursor = limbus_signal_append_text(cursor, end, "+");
+    cursor = limbus_signal_append_hex(cursor, end, address - map.start);
+    cursor = limbus_signal_append_text(cursor, end, "/file+");
+    return limbus_signal_append_hex(cursor, end, address - map.start + map.file_offset);
+}
+
+/** 追加 [from, to) 内的 32 位指令字，mark 处加 '>'；调用方保证区间落在可读映射内。 */
+static char *limbus_signal_append_words(char *cursor, char *end,
+                                        uintptr_t from, uintptr_t to, uintptr_t mark) {
+    static const char hex[] = "0123456789abcdef";
+    for (uintptr_t a = from; a < to && end - cursor > 12; a += 4) {
+        uint32_t word = *reinterpret_cast<const volatile uint32_t *>(a);
+        if (a != from) {
+            *cursor++ = ' ';
+        }
+        if (a == mark) {
+            *cursor++ = '>';
+        }
+        for (int shift = 28; shift >= 0; shift -= 4) {
+            *cursor++ = hex[(word >> shift) & 0xf];
+        }
+    }
+    return cursor;
+}
+
+static void limbus_signal_flush_line(char *buffer, char *cursor) {
+    *cursor++ = '\n';
+    size_t length = static_cast<size_t>(cursor - buffer);
+    limbus_persist_signal_diagnostic(buffer, length);
+    limbus_signal_raw_syscall4(__NR_write, STDERR_FILENO, reinterpret_cast<long>(buffer),
+                               static_cast<long>(length), 0);
+}
+
+/** 初始化阶段缓存的模块表能识别该地址（如 boot.oat / libart），说明不是 libil2cpp。 */
+static bool limbus_signal_cached_module_known(uintptr_t address) {
+    int active = g_limbus_signal_module_active == 0 ? 0 : 1;
+    sig_atomic_t count = g_limbus_signal_module_counts[active];
+    if (count < 0 || static_cast<size_t>(count) > kLimbusSignalModuleLimit) {
+        return false;
+    }
+    for (sig_atomic_t i = 0; i < count; ++i) {
+        const LimbusSignalModule &module = g_limbus_signal_modules[active][i];
+        if (address >= module.start && address < module.end) {
+            return !limbus_signal_text_contains(module.name, "libil2cpp");
+        }
+    }
+    return false;
+}
+
+static void limbus_record_il2cpp_fault(siginfo_t *info, void *context) {
+    if (context == nullptr || g_limbus_il2cpp_fault_records >= 4) {
+        return;
+    }
+    auto *ucontext = reinterpret_cast<ucontext_t *>(context);
+    uintptr_t pc = static_cast<uintptr_t>(ucontext->uc_mcontext.pc);
+    // ART 隐式空指针检查等高频非致命 SIGSEGV 落在已缓存模块内，直接跳过，避免每次都扫描 maps。
+    if (limbus_signal_cached_module_known(pc)) {
+        return;
+    }
+    LimbusSignalMap pc_map = {};
+    if (!limbus_signal_find_map(pc, &pc_map)
+            || pc_map.perms[0] != 'r' || pc_map.perms[2] != 'x'
+            || !limbus_signal_text_contains(pc_map.name, "libil2cpp.so")) {
+        return;
+    }
+    g_limbus_il2cpp_fault_records = g_limbus_il2cpp_fault_records + 1;
+
+    char line[1536];
+    char *end = line + sizeof(line) - 2;
+    char *cursor = line;
+    struct timespec now = {};
+    limbus_signal_raw_syscall4(__NR_clock_gettime, CLOCK_REALTIME, reinterpret_cast<long>(&now), 0, 0);
+    cursor = limbus_signal_append_text(cursor, end, "Limbus il2cpp fault: ts=");
+    cursor = limbus_signal_append_signed(cursor, end, static_cast<long>(now.tv_sec));
+    cursor = limbus_signal_append_text(cursor, end, " pid=");
+    cursor = limbus_signal_append_signed(cursor, end, limbus_signal_raw_syscall4(__NR_getpid, 0, 0, 0, 0));
+    cursor = limbus_signal_append_text(cursor, end, " tid=");
+    cursor = limbus_signal_append_signed(cursor, end, limbus_signal_raw_syscall4(__NR_gettid, 0, 0, 0, 0));
+    char thread_name[17] = {};
+    if (limbus_signal_raw_syscall4(__NR_prctl, PR_GET_NAME, reinterpret_cast<long>(thread_name), 0, 0) == 0) {
+        thread_name[16] = '\0';
+        cursor = limbus_signal_append_text(cursor, end, " thread=");
+        cursor = limbus_signal_append_text(cursor, end, thread_name);
+    }
+    cursor = limbus_signal_append_text(cursor, end, " addr=");
+    cursor = limbus_signal_append_hex(cursor, end,
+                                      info != nullptr ? reinterpret_cast<uintptr_t>(info->si_addr) : 0);
+    cursor = limbus_signal_append_text(cursor, end, " pc=");
+    cursor = limbus_signal_append_location(cursor, end, pc, nullptr);
+    cursor = limbus_signal_append_text(cursor, end, " map=");
+    cursor = limbus_signal_append_hex(cursor, end, pc_map.start);
+    cursor = limbus_signal_append_text(cursor, end, "-");
+    cursor = limbus_signal_append_hex(cursor, end, pc_map.end);
+    cursor = limbus_signal_append_text(cursor, end, " sp=");
+    cursor = limbus_signal_append_hex(cursor, end, static_cast<uintptr_t>(ucontext->uc_mcontext.sp));
+    for (size_t i = 16; i < 31; ++i) {
+        cursor = limbus_signal_append_text(cursor, end, " x");
+        cursor = limbus_signal_append_signed(cursor, end, static_cast<long>(i));
+        cursor = limbus_signal_append_text(cursor, end, "=");
+        cursor = limbus_signal_append_hex(cursor, end, static_cast<uintptr_t>(ucontext->uc_mcontext.regs[i]));
+    }
+    limbus_signal_flush_line(line, cursor);
+    __android_log_write(ANDROID_LOG_ERROR, "LimbusSIG", "Limbus il2cpp fault recorded");
+
+    // 故障点前 128 字节、后 32 字节（截断到当前映射内）。
+    uintptr_t code_from = pc >= pc_map.start + 128 ? pc - 128 : pc_map.start;
+    uintptr_t code_to = pc + 32 <= pc_map.end ? pc + 32 : pc_map.end;
+    code_from &= ~static_cast<uintptr_t>(3);
+    cursor = line;
+    cursor = limbus_signal_append_text(cursor, end, "  il2cpp code from=pc-");
+    cursor = limbus_signal_append_signed(cursor, end, static_cast<long>(pc - code_from));
+    cursor = limbus_signal_append_text(cursor, end, " words=[");
+    cursor = limbus_signal_append_words(cursor, end, code_from, code_to, pc);
+    cursor = limbus_signal_append_text(cursor, end, "]");
+    limbus_signal_flush_line(line, cursor);
+
+    // 帧指针调用链：frame#0 为 lr，其余沿 x29 回溯；只在当前线程栈范围内读取。
+    constexpr uintptr_t kPointerMask = 0x0000ffffffffffffULL;
+    uintptr_t sp = static_cast<uintptr_t>(ucontext->uc_mcontext.sp);
+    uintptr_t fp = static_cast<uintptr_t>(ucontext->uc_mcontext.regs[29]);
+    uintptr_t return_address = static_cast<uintptr_t>(ucontext->uc_mcontext.regs[30]) & kPointerMask;
+    for (int frame = 0; frame < 24 && return_address != 0; ++frame) {
+        cursor = line;
+        cursor = limbus_signal_append_text(cursor, end, "  il2cpp frame#");
+        cursor = limbus_signal_append_signed(cursor, end, frame);
+        cursor = limbus_signal_append_text(cursor, end, " ret=");
+        LimbusSignalMap frame_map = {};
+        cursor = limbus_signal_append_location(cursor, end, return_address, &frame_map);
+        if (frame < 4 && frame_map.end != 0 && frame_map.perms[0] == 'r' && frame_map.perms[2] == 'x'
+                && return_address >= frame_map.start + 32 && return_address <= frame_map.end) {
+            cursor = limbus_signal_append_text(cursor, end, " call_site=[");
+            cursor = limbus_signal_append_words(cursor, end, return_address - 32, return_address, 0);
+            cursor = limbus_signal_append_text(cursor, end, "]");
+        }
+        limbus_signal_flush_line(line, cursor);
+
+        if ((fp & 7U) != 0 || fp < sp || fp - sp > 8U * 1024U * 1024U
+                || !limbus_signal_is_mapped(fp) || !limbus_signal_is_mapped(fp + 8)) {
+            break;
+        }
+        uintptr_t next_fp = *reinterpret_cast<const volatile uintptr_t *>(fp);
+        return_address = *reinterpret_cast<const volatile uintptr_t *>(fp + 8) & kPointerMask;
+        if (next_fp <= fp) {
+            // 记录最后一帧返回地址后结束。
+            if (return_address != 0 && frame + 1 < 24) {
+                cursor = line;
+                cursor = limbus_signal_append_text(cursor, end, "  il2cpp frame#");
+                cursor = limbus_signal_append_signed(cursor, end, frame + 1);
+                cursor = limbus_signal_append_text(cursor, end, " ret=");
+                cursor = limbus_signal_append_location(cursor, end, return_address, nullptr);
+                limbus_signal_flush_line(line, cursor);
+            }
+            break;
+        }
+        fp = next_fp;
+    }
+
+    // 汉化运行库最近几次文本替换。
+    char recent[1400];
+    size_t recent_length = format_limbus_translation_recent(recent, sizeof(recent));
+    if (recent_length > 0) {
+        limbus_persist_signal_diagnostic(recent, recent_length);
+    } else {
+        static const char none[] = "  translation recent: <none>\n";
+        limbus_persist_signal_diagnostic(none, sizeof(none) - 1);
+    }
+}
 #endif
 
 // int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact);
@@ -2709,6 +3031,10 @@ static void limbus_sigsegv_guard(int sig, siginfo_t *info, void *context) {
 #endif
     syscall(__NR_write, STDERR_FILENO, diagnostic, diagnostic_length);
     __android_log_write(ANDROID_LOG_ERROR, "LimbusSIG", diagnostic);
+#if defined(__aarch64__)
+    // 下游（Crashlytics/AppSealing）可能直接结束进程，必须在调用下游前完成 IL2CPP 取证。
+    limbus_record_il2cpp_fault(info, context);
+#endif
     }
 
     // 先交下游处理正常 ART 隐式检查；已消费的信号无需再次终止进程。

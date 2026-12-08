@@ -811,6 +811,169 @@ class TranslationIndexCompilerTest {
         assertTrue(properties.matchesTranslationArchive("old-archive"))
     }
 
+    /** 老技能与老 EGO 中以空格定界的裸中文关键词必须还原为原生 `[KeywordID]`，且优先选 Bufs 主表并最长匹配。 */
+    @Test
+    fun restoresLegacySpaceDelimitedKeywordsInOldSkillsAndEgo() {
+        val collector = TranslationRecordCollector()
+        val compiler = TranslationIndexCompiler().apply {
+            collector.collect(
+                "jp/JP_Bufs.json",
+                """{"dataList":[
+                    {"id":"Combustion","name":"火傷","desc":"火傷 説明"},
+                    {"id":"Laceration","name":"出血","desc":"出血 説明"},
+                    {"id":"Vibration","name":"振動","desc":"振動 説明"},
+                    {"id":"Burst","name":"破裂","desc":"破裂 説明"},
+                    {"id":"Sinking","name":"沈潜","desc":"沈潜 説明"},
+                    {"id":"Charge","name":"充電","desc":"充電 説明"},
+                    {"id":"ChargeForceField","name":"充電力場","desc":"充電力場 説明"},
+                    {"id":"SlashTakeDamageDown","name":"斬撃保護","desc":"斬撃保護 説明"},
+                    {"id":"Enhancement","name":"強壮","desc":"強壮 説明"},
+                    {"id":"ScarletTakeDamageUp","name":"色欲脆弱","desc":"色欲脆弱 説明"},
+                    {"id":"ShamrockTakeDamageUp","name":"暴食脆弱","desc":"暴食脆弱 説明"}
+                ]}""",
+                """{"dataList":[
+                    {"id":"Combustion","name":"烧伤","desc":"烧伤 说明"},
+                    {"id":"Laceration","name":"流血","desc":"流血 说明"},
+                    {"id":"Vibration","name":"震颤","desc":"震颤 说明"},
+                    {"id":"Burst","name":"破裂","desc":"破裂 说明"},
+                    {"id":"Sinking","name":"沉沦","desc":"沉沦 说明"},
+                    {"id":"Charge","name":"充能","desc":"充能 说明"},
+                    {"id":"ChargeForceField","name":"充能力场","desc":"充能力场 说明"},
+                    {"id":"SlashTakeDamageDown","name":"斩击守护","desc":"斩击守护 说明"},
+                    {"id":"Enhancement","name":"强壮","desc":"强壮 说明"},
+                    {"id":"ScarletTakeDamageUp","name":"色欲易损","desc":"色欲易损 说明"},
+                    {"id":"ShamrockTakeDamageUp","name":"暴食易损","desc":"暴食易损 说明"}
+                ]}"""
+            ).forEach(::add)
+            // BattleKeywords 中的分类词 Burn/Bleeding 和暴怒(Anger) 不得压过 Bufs 或污染技能正文。
+            collector.collect(
+                "jp/JP_BattleKeywords.json",
+                """{"dataList":[
+                    {"id":"Burn","name":"火傷"},
+                    {"id":"Bleeding","name":"出血"},
+                    {"id":"Anger","name":"憤怒"}
+                ]}""",
+                """{"dataList":[
+                    {"id":"Burn","name":"烧伤"},
+                    {"id":"Bleeding","name":"流血"},
+                    {"id":"Anger","name":"暴怒"}
+                ]}"""
+            ).forEach(::add)
+            collector.collect(
+                "jp/JP_Skills_Ego.json",
+                """{"dataList":[{"id":2120111,"levelList":[{"level":4,"name":"ある日、突然","desc":"","coinlist":[{"coindescs":[{"desc":"[OnSucceedAttack] 対象にランダムな効果(火傷、出血、振動、破裂、沈潜)を10付与"}]}]}]}]}""",
+                """{"dataList":[{"id":2120111,"levelList":[{"level":4,"name":"某一日，突然","desc":"","coinlist":[{"coindescs":[{"desc":"[OnSucceedAttack] 使目标增加10级某1种随机效果的强度，该效果可能为烧伤 、流血 、震颤 、破裂 或沉沦 "}]}]}]}]}"""
+            ).forEach(::add)
+            collector.collect(
+                "jp/JP_Skills_personality-06.json",
+                """{"dataList":[{"id":1060602,"levelList":[{"level":4,"name":"清掃支援","desc":"[WhenUse] 自身に充電を3得る\n憤怒 共鳴時、追加効果","coinlist":[{"coindescs":[{"desc":"[OnSucceedAttack] 自身の充電回数が5以上なら、次のターンに充電力場を1得る(最大4)"}]}]}]}]}""",
+                """{"dataList":[{"id":1060602,"levelList":[{"level":4,"name":"清扫支援","desc":"[WhenUse] 使自身获得3层充能 \n暴怒 共鸣时，触发额外效果","coinlist":[{"coindescs":[{"desc":"[OnSucceedAttack] 若自身的充能 层数不低于5层，下回合使自身获得1层充能力场 (最多获得4层)"}]}]}]}]}"""
+            ).forEach(::add)
+            collector.collect(
+                "jp/JP_Skills_personality-01.json",
+                """{"dataList":[{"id":1010101,"levelList":[{"level":4,"name":"旧技","desc":"斬撃保護 と強壮 を得て、色欲脆弱 と暴食脆弱 を付与"}]}]}""",
+                """{"dataList":[{"id":1010101,"levelList":[{"level":4,"name":"旧技","desc":"获得斩击守护 与强壮 ，并施加色欲易损 与暴食易损 "}]}]}"""
+            ).forEach(::add)
+        }
+
+        val compiled = compiler.compile("2026120801", "archive")
+
+        assertEquals(
+            "[OnSucceedAttack] 使目标增加10级某1种随机效果的强度，该效果可能为[Combustion]、[Laceration]、[Vibration]、[Burst]或[Sinking]",
+            compiled.contextEntries[
+                "id=2120111\u001fdesc\u001f[OnSucceedAttack] 対象にランダムな効果(火傷、出血、振動、破裂、沈潜)を10付与"
+            ]
+        )
+        assertEquals(
+            "[WhenUse] 使自身获得3层[Charge]\n暴怒 共鸣时，触发额外效果",
+            compiled.contextEntries[
+                "id=1060602\u001fdesc\u001f[WhenUse] 自身に充電を3得る\n憤怒 共鳴時、追加効果"
+            ]
+        )
+        assertEquals(
+            "[OnSucceedAttack] 若自身的[Charge]层数不低于5层，下回合使自身获得1层[ChargeForceField](最多获得4层)",
+            compiled.contextEntries[
+                "id=1060602\u001fdesc\u001f[OnSucceedAttack] 自身の充電回数が5以上なら、次のターンに充電力場を1得る(最大4)"
+            ]
+        )
+        assertEquals(
+            "获得[SlashTakeDamageDown]与[Enhancement]，并施加[ScarletTakeDamageUp]与[ShamrockTakeDamageUp]",
+            compiled.contextEntries[
+                "id=1010101\u001fdesc\u001f斬撃保護 と強壮 を得て、色欲脆弱 と暴食脆弱 を付与"
+            ]
+        )
+        // Bufs 自身正文不得被替换为 [ID]，TMP 术语表也不得混入合成占位符。
+        assertEquals("烧伤 说明", compiled.contextEntries["id=Combustion\u001fdesc\u001f火傷 説明"])
+        assertTrue(compiled.termEntries.values.none { "[Combustion]" in it || "[Charge]" in it })
+    }
+
+    /** 非白名单表、无空格普通词、未获原文佐证、保护标签内与多义长词后缀均不得误替换。 */
+    @Test
+    fun skipsLegacyKeywordRestorationOutsideAllowlistAndOnAmbiguousOrUnconfirmedText() {
+        val collector = TranslationRecordCollector()
+        val compiler = TranslationIndexCompiler().apply {
+            collector.collect(
+                "jp/JP_Bufs.json",
+                """{"dataList":[
+                    {"id":"Combustion","name":"火傷"},
+                    {"id":"RailBuffForLine2_D_ENEMY","name":"加速"},
+                    {"id":"TimeAccelA","name":"超精密時間加速"},
+                    {"id":"TimeAccelB","name":"超精密時間加速"}
+                ]}""",
+                """{"dataList":[
+                    {"id":"Combustion","name":"烧伤"},
+                    {"id":"RailBuffForLine2_D_ENEMY","name":"加速"},
+                    {"id":"TimeAccelA","name":"超精密时间加速"},
+                    {"id":"TimeAccelB","name":"超精密时间加速"}
+                ]}"""
+            ).forEach(::add)
+            collector.collect(
+                "jp/StoryData/JP_S101A.json",
+                """{"dataList":[{"id":1,"content":"火傷 が治った"}]}""",
+                """{"dataList":[{"id":1,"content":"烧伤 已经痊愈"}]}"""
+            ).forEach(::add)
+            collector.collect(
+                "jp/JP_Skills_personality-02.json",
+                """{"dataList":[{"id":1020101,"levelList":[{"level":4,"name":"火傷 斬り","desc":"特殊火傷と[Combustion]と<link=\"Combustion\">火傷 </link>と<noparse>火傷 </noparse>、未佐証テキスト"}]}]}""",
+                """{"dataList":[{"id":1020101,"levelList":[{"level":4,"name":"烧伤 斩击","desc":"特殊烧伤与[Combustion]与<link=\"Combustion\">烧伤 </link>与<noparse>烧伤 </noparse>、无佐证"}]}]}"""
+            ).forEach(::add)
+            collector.collect(
+                "jp/JP_EGOgift_Test.json",
+                """{"dataList":[
+                    {"id":9001,"desc":"自身に超精密時間加速を5得る"},
+                    {"id":9002,"desc":"ランダムな説明文"}
+                ]}""",
+                """{"dataList":[
+                    {"id":9001,"desc":"使自身获得5层超精密时间加速 "},
+                    {"id":9002,"desc":"未在原文出现的烧伤 文本"}
+                ]}"""
+            ).forEach(::add)
+        }
+
+        val compiled = compiler.compile("2026120801", "archive")
+
+        // 剧情与技能 name 不在白名单内，原样保留。
+        assertEquals("烧伤 已经痊愈", compiled.uniqueEntries["火傷 が治った"])
+        assertEquals("烧伤 斩击", compiled.contextEntries["id=1020101\u001fname\u001f火傷 斬り"])
+        // 无尾随空格的「特殊烧伤」及保护块内文本均原样保留。
+        assertEquals(
+            "特殊烧伤与[Combustion]与<link=\"Combustion\">烧伤 </link>与<noparse>烧伤 </noparse>、无佐证",
+            compiled.contextEntries[
+                "id=1020101\u001fdesc\u001f特殊火傷と[Combustion]と<link=\"Combustion\">火傷 </link>と<noparse>火傷 </noparse>、未佐証テキスト"
+            ]
+        )
+        // 歧义长词占位阻止后缀「加速 」误切「超精密时间加速 」。
+        assertEquals(
+            "使自身获得5层超精密时间加速 ",
+            compiled.contextEntries["id=9001\u001fdesc\u001f自身に超精密時間加速を5得る"]
+        )
+        // 日文原文未出现「火傷」或 `[Combustion]`，不得误还原。
+        assertEquals(
+            "未在原文出现的烧伤 文本",
+            compiled.contextEntries["id=9002\u001fdesc\u001fランダムな説明文"]
+        )
+    }
+
     /** 未达到日文源覆盖率门槛时，不能发布残缺索引替换旧版本。 */
     @Test
     fun requiresNinetyPercentOfJapaneseSourcesBeforeActivation() {

@@ -278,6 +278,11 @@ class ContainerPatchInstaller(
     }
 
     /**
+     * 返回当前正在生效或最新缓存的汉化底包目录（供增量补丁原地合并定位目标目录）。
+     */
+    fun resolveActivePatchDirectory(): Path? = latestPatchDirectory()
+
+    /**
      * 读取最新已导入缓存目录的元数据摘要（即使容器尚未下载日文资源也可展示已导入版本和文件数）。
      */
     fun latestCachedPatchMetadata(): CachedPatchMetadata? {
