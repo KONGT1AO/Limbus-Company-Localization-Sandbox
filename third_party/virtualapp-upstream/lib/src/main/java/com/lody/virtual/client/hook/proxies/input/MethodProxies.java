@@ -61,13 +61,41 @@ class MethodProxies {
 
         @Override
         public Object call(Object who, Method method, Object... args) throws Throwable {
-            int editorInfoIndex = ArrayUtils.indexOfFirst(args, EditorInfo.class);
-            if (editorInfoIndex != -1) {
-                EditorInfo attribute = (EditorInfo) args[editorInfoIndex];
-                // 系统会校验 EditorInfo 包名是否属于 Binder 调用者 UID；这里必须改成宿主包名。
-                attribute.packageName = getHostPkg();
-            }
+            sanitizeInputMethodArgs(args, getAppPkg(), getHostPkg());
             return method.invoke(who, args);
+        }
+    }
+
+    /**
+     * 对所有未单独列出的 IInputMethodManager 方法做统一包名兜底修正，
+     * 兼容 Android 14～17 新增的输入法调用接口。
+     */
+    static class DefaultInputMethodProxy extends MethodProxy {
+
+        @Override
+        public String getMethodName() {
+            return "*";
+        }
+
+        @Override
+        public Object call(Object who, Method method, Object... args) throws Throwable {
+            sanitizeInputMethodArgs(args, getAppPkg(), getHostPkg());
+            return method.invoke(who, args);
+        }
+    }
+
+    private static void sanitizeInputMethodArgs(Object[] args, String appPkg, String hostPkg) {
+        if (args == null || hostPkg == null) {
+            return;
+        }
+        for (int i = 0; i < args.length; i++) {
+            Object arg = args[i];
+            if (arg instanceof EditorInfo) {
+                // 系统会校验 EditorInfo 包名是否属于 Binder 调用者 UID；这里必须改成宿主包名。
+                ((EditorInfo) arg).packageName = hostPkg;
+            } else if (arg instanceof String && appPkg != null && appPkg.equals(arg)) {
+                args[i] = hostPkg;
+            }
         }
     }
 }

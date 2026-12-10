@@ -13,6 +13,7 @@ class AppIconManagerTest {
     ) : ComponentStateStore {
         val states = initialStates.toMutableMap()
         val operations = mutableListOf<Pair<String, Boolean>>()
+        val batches = mutableListOf<List<Pair<String, Boolean>>>()
 
         override fun getState(aliasClassName: String): Int =
             states[aliasClassName] ?: PackageManager.COMPONENT_ENABLED_STATE_DEFAULT
@@ -24,6 +25,11 @@ class AppIconManagerTest {
             } else {
                 PackageManager.COMPONENT_ENABLED_STATE_DISABLED
             }
+        }
+
+        override fun applyBatch(updates: List<Pair<String, Boolean>>) {
+            batches += updates
+            super.applyBatch(updates)
         }
     }
 
@@ -68,45 +74,61 @@ class AppIconManagerTest {
     }
 
     @Test
-    fun `switching to sinners enables target alias before disabling others`() {
+    fun `switching to sinners enables target alias and only disables active alias in a single batch`() {
         val store = FakeComponentStateStore()
 
         assertTrue(AppIconManager.applyPreset(store, AppIconPreset.PWIE))
         assertEquals(AppIconPreset.PWIE, AppIconManager.currentPreset(store))
+        assertEquals(1, store.batches.size)
         assertEquals(
-            AppIconPreset.PWIE.aliasClassName to true,
-            store.operations.first()
+            listOf(
+                AppIconPreset.PWIE.aliasClassName to true,
+                AppIconPreset.XICUN.aliasClassName to false
+            ),
+            store.operations
         )
-        assertEquals(AppIconPreset.entries.size - 1, store.operations.drop(1).size)
         assertFalse(AppIconManager.applyPreset(store, AppIconPreset.PWIE))
 
         store.operations.clear()
+        store.batches.clear()
         assertTrue(AppIconManager.applyPreset(store, AppIconPreset.YI_SANG))
         assertEquals(AppIconPreset.YI_SANG, AppIconManager.currentPreset(store))
+        assertEquals(1, store.batches.size)
         assertEquals(
-            AppIconPreset.YI_SANG.aliasClassName to true,
-            store.operations.first()
+            listOf(
+                AppIconPreset.YI_SANG.aliasClassName to true,
+                AppIconPreset.PWIE.aliasClassName to false
+            ),
+            store.operations
         )
-        val disabledAliases = store.operations.drop(1)
-        assertEquals(AppIconPreset.entries.size - 1, disabledAliases.size)
-        assertTrue(disabledAliases.all { !it.second })
-        assertFalse(disabledAliases.any { it.first == AppIconPreset.YI_SANG.aliasClassName })
 
-        // 切换到格里高尔，同样应先启用目标别名并保留其余 14 项禁用顺序与幂等性
+        // 切换到格里高尔：仅单次批量提交启用格里高尔与禁用李箱，不重复触碰其余已禁用别名
         store.operations.clear()
+        store.batches.clear()
         assertTrue(AppIconManager.applyPreset(store, AppIconPreset.GREGOR))
         assertEquals(AppIconPreset.GREGOR, AppIconManager.currentPreset(store))
-        assertEquals(AppIconPreset.GREGOR.aliasClassName to true, store.operations.first())
-        assertEquals(AppIconPreset.entries.size - 1, store.operations.drop(1).size)
+        assertEquals(1, store.batches.size)
+        assertEquals(
+            listOf(
+                AppIconPreset.GREGOR.aliasClassName to true,
+                AppIconPreset.YI_SANG.aliasClassName to false
+            ),
+            store.operations
+        )
         assertFalse(AppIconManager.applyPreset(store, AppIconPreset.GREGOR))
 
         // 再切换回当期默认惜春
         store.operations.clear()
+        store.batches.clear()
         assertTrue(AppIconManager.applyPreset(store, AppIconPreset.XICUN))
         assertEquals(AppIconPreset.XICUN, AppIconManager.currentPreset(store))
+        assertEquals(1, store.batches.size)
         assertEquals(
-            AppIconPreset.XICUN.aliasClassName to true,
-            store.operations.first()
+            listOf(
+                AppIconPreset.XICUN.aliasClassName to true,
+                AppIconPreset.GREGOR.aliasClassName to false
+            ),
+            store.operations
         )
     }
 

@@ -141,6 +141,13 @@ enum class AppIconPreset(
 internal interface ComponentStateStore {
     fun getState(aliasClassName: String): Int
     fun setEnabled(aliasClassName: String, enabled: Boolean)
+
+    /** 批量提交别名状态变更；Android 13+ 使用原子批量接口以减少系统桌面多次广播刷新。 */
+    fun applyBatch(updates: List<Pair<String, Boolean>>) {
+        updates.forEach { (aliasClassName, enabled) ->
+            setEnabled(aliasClassName, enabled)
+        }
+    }
 }
 
 /** 抽象待切换图标的轻量持久化存储，供原生 SharedPreferences 与单测共用。 */
@@ -359,22 +366,24 @@ object AppIconManager {
         val active = AppIconPreset.entries.firstOrNull { preset ->
             store.getState(preset.aliasClassName) == PackageManager.COMPONENT_ENABLED_STATE_ENABLED
         } ?: return false
-        var changed = false
-        AppIconPreset.entries.forEach { preset ->
-            if (preset != active) {
-                val state = store.getState(preset.aliasClassName)
-                val shouldDisable = state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
-                    (preset.isDefault && state == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)
-                if (shouldDisable) {
-                    store.setEnabled(preset.aliasClassName, enabled = false)
-                    changed = true
+        val updates = buildList {
+            AppIconPreset.entries.forEach { preset ->
+                if (preset != active) {
+                    val state = store.getState(preset.aliasClassName)
+                    val shouldDisable = state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
+                        (preset.isDefault && state == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)
+                    if (shouldDisable) {
+                        add(preset.aliasClassName to false)
+                    }
                 }
             }
         }
-        if (changed) {
+        if (updates.isNotEmpty()) {
+            store.applyBatch(updates)
             onReconciled?.invoke(active)
+            return true
         }
-        return changed
+        return false
     }
 
     internal fun applyPreset(
@@ -398,13 +407,27 @@ object AppIconManager {
             return false
         }
 
-        // 先激活目标入口再关闭其余别名，防止切换瞬间桌面找不到已启用的 LAUNCHER Activity。
-        store.setEnabled(target.aliasClassName, enabled = true)
-        AppIconPreset.entries.forEach { preset ->
-            if (preset != target) {
-                store.setEnabled(preset.aliasClassName, enabled = false)
+        // 仅提交实际需要变化的别名（先启用目标，再禁用当前仍激活或默认生效的旧别名），
+        // 避免对已禁用的其余十余个别名重复发送变更广播干扰系统桌面刷新。
+        val updates = buildList {
+            if (store.getState(target.aliasClassName) != PackageManager.COMPONENT_ENABLED_STATE_ENABLED) {
+                add(target.aliasClassName to true)
+            }
+            AppIconPreset.entries.forEach { preset ->
+                if (preset != target) {
+                    val state = store.getState(preset.aliasClassName)
+                    val needsDisable = state == PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
+                        (preset.isDefault && state == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)
+                    if (needsDisable) {
+                        add(preset.aliasClassName to false)
+                    }
+                }
             }
         }
+        if (updates.isEmpty()) {
+            return false
+        }
+        store.applyBatch(updates)
         onApplied?.invoke()
         return true
     }
@@ -446,6 +469,29 @@ object AppIconManager {
                 newState,
                 PackageManager.DONT_KILL_APP
             )
+        }
+
+        override fun applyBatch(updates: List<Pair<String, Boolean>>) {
+            if (updates.isEmpty()) return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && updates.size > 1) {
+                val settings = updates.map { (aliasClassName, enabled) ->
+                    val newState = if (enabled) {
+                        PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+                    } else {
+                        PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+                    }
+                    PackageManager.ComponentEnabledSetting(
+                        ComponentName(context.packageName, aliasClassName),
+                        newState,
+                        PackageManager.DONT_KILL_APP
+                    )
+                }
+                val batched = runCatching {
+                    pm.setComponentEnabledSettings(settings)
+                }.isSuccess
+                if (batched) return
+            }
+            super.applyBatch(updates)
         }
     }
 }

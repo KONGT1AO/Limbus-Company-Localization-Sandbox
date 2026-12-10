@@ -1882,7 +1882,7 @@ private fun SettingsPage(
                     badge = selectedAppIcon.displayName
                 ) {
                     Text(
-                        text = "选择后返回桌面自动生效（桌面应用名称保持不变），部分机型需等待数秒刷新。",
+                        text = "选择后返回桌面自动生效（桌面应用名称保持不变），部分机型需等待数秒刷新。若开启了「应用抽屉」模式且主屏旧图标未刷新或提示未安装，移除主屏旧图标并从应用抽屉重新拖出即可。",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall
                     )

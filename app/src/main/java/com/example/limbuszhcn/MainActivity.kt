@@ -104,6 +104,7 @@ import com.example.limbuszhcn.update.TranslationSourceKind
 import com.example.limbuszhcn.update.TranslationSourceStore
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 承载 Limbus PE 虚拟容器汉化启动器的主界面，支持：
@@ -149,6 +150,7 @@ class MainActivity : ComponentActivity() {
     private var suppressPendingIconApplyOnNextStop: Boolean = false
 
     private var onResumeGameStateRefresh: (() -> Unit)? = null
+    private val gameStateRefreshSeq = AtomicLong(0L)
 
     private fun readContainerStatus(): ContainerStatus =
         runCatching {
@@ -440,7 +442,30 @@ class MainActivity : ComponentActivity() {
                 checkMeowphistoIncrementalPatch(silent = true)
             }
 
+            fun scheduleForegroundGameStateRecheck(refreshToken: Long) {
+                Thread {
+                    runCatching { Thread.sleep(600L) }
+                    if (gameStateRefreshSeq.get() != refreshToken) {
+                        return@Thread
+                    }
+                    if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                        return@Thread
+                    }
+                    val recheckedRunning = runCatching {
+                        containerRuntime.isGameRunning()
+                    }.getOrDefault(false)
+                    runOnUiThread {
+                        if (gameStateRefreshSeq.get() == refreshToken &&
+                            lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
+                        ) {
+                            gameRunning = recheckedRunning
+                        }
+                    }
+                }.start()
+            }
+
             fun syncUiSnapshots() {
+                val refreshToken = gameStateRefreshSeq.incrementAndGet()
                 val installer = runCatching { createInstaller() }.getOrNull()
                 val status = readContainerStatus()
                 val running = runCatching { containerRuntime.isGameRunning() }.getOrDefault(false)
@@ -467,9 +492,13 @@ class MainActivity : ComponentActivity() {
                         compatibilityReport = report
                     }
                 }
+                if (running) {
+                    scheduleForegroundGameStateRecheck(refreshToken)
+                }
             }
 
             onResumeGameStateRefresh = {
+                val refreshToken = gameStateRefreshSeq.incrementAndGet()
                 Thread {
                     val running = runCatching {
                         containerRuntime.isGameRunning()
@@ -498,6 +527,9 @@ class MainActivity : ComponentActivity() {
                             pendingInstallApkFile = null
                             launchApkInstall(queuedApk)
                         }
+                    }
+                    if (running) {
+                        scheduleForegroundGameStateRecheck(refreshToken)
                     }
                 }.start()
             }

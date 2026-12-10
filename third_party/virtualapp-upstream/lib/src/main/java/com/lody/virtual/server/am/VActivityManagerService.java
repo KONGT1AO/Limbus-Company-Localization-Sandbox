@@ -1026,13 +1026,20 @@ public class VActivityManagerService extends IActivityManager.Stub {
      */
     private boolean isStubProcessAlive(int vpid, boolean is64bit,
                                        List<ActivityManager.RunningAppProcessInfo> runningProcesses) {
+        return isStubProcessAlive(vpid, -1, is64bit, runningProcesses);
+    }
+
+    private boolean isStubProcessAlive(int vpid, int expectedPid, boolean is64bit,
+                                       List<ActivityManager.RunningAppProcessInfo> runningProcesses) {
         String stubPackageName = StubManifest.getStubPackageName(is64bit);
         if (TextUtils.isEmpty(stubPackageName)) {
             return false;
         }
         String expectedProcessName = stubPackageName + ":p" + vpid;
         for (ActivityManager.RunningAppProcessInfo process : runningProcesses) {
-            if (process != null && TextUtils.equals(expectedProcessName, process.processName)) {
+            if (process != null
+                    && TextUtils.equals(expectedProcessName, process.processName)
+                    && (expectedPid <= 0 || process.pid == expectedPid)) {
                 return true;
             }
         }
@@ -1182,7 +1189,7 @@ public class VActivityManagerService extends IActivityManager.Stub {
                     // 此时通过 OS 运行进程表验证其存活性，绝不误判为死亡。
                     List<ActivityManager.RunningAppProcessInfo> runningProcesses =
                             VirtualCore.get().getRunningAppProcessesEx();
-                    clientRunning = isStubProcessAlive(r.vpid, r.is64bit, runningProcesses);
+                    clientRunning = isStubProcessAlive(r.vpid, r.pid, r.is64bit, runningProcesses);
                 }
                 running |= clientRunning;
                 if(foreground) {

@@ -24,19 +24,29 @@ public class WindowSessionPatch extends MethodInvocationProxy<MethodInvocationSt
 	@Override
     public void onBindMethods() {
         addMethodProxy(new BaseMethodProxy("add"));
-        addMethodProxy(new BaseMethodProxy("addToDisplay") {
-            @Override
-            public Object call(Object who, Method method, Object... args) throws Throwable {
-                if (isDrawOverlays() && VirtualCore.getConfig().isDisableDrawOverlays(getAppPkg())) {
-                    return ADD_PERMISSION_DENIED;
-                }
-                return super.call(who, method, args);
-            }
-        });
+        addMethodProxy(new AddToDisplayProxy("addToDisplay"));
+        // Android 11+ (API 30+) ViewRootImpl 添加 Dialog（含 Unity 软键盘对话框）改走 *AsUser 接口。
+        addMethodProxy(new AddToDisplayProxy("addToDisplayAsUser"));
         addMethodProxy(new BaseMethodProxy("addToDisplayWithoutInputChannel"));
+        addMethodProxy(new BaseMethodProxy("addToDisplayWithoutInputChannelAsUser"));
         addMethodProxy(new BaseMethodProxy("addWithoutInputChannel"));
 		addMethodProxy(new Relayout("relayout"));
+        addMethodProxy(new Relayout("relayoutAsync"));
 	}
+
+    private static final class AddToDisplayProxy extends BaseMethodProxy {
+        AddToDisplayProxy(String name) {
+            super(name);
+        }
+
+        @Override
+        public Object call(Object who, Method method, Object... args) throws Throwable {
+            if (isDrawOverlays() && VirtualCore.getConfig().isDisableDrawOverlays(getAppPkg())) {
+                return ADD_PERMISSION_DENIED;
+            }
+            return super.call(who, method, args);
+        }
+    }
 
 
 	@Override

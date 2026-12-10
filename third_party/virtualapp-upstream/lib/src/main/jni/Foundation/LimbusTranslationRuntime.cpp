@@ -38,20 +38,6 @@ const uint32_t kIndexSchema = 16;
 const uint32_t kMaxEntries = 1000000;
 const uint32_t kMaxStringBytes = 16 * 1024 * 1024;
 
-// build 296：崩溃取证用的最近替换环形缓冲。只写固定大小的静态数组，
-// 读取方（SIGSEGV 处理函数）不加锁，偶发读到半写入的条目可以接受。
-constexpr size_t kRecentTranslationSlots = 8;
-constexpr size_t kRecentTranslationTextBytes = 72;
-struct RecentTranslationRecord {
-    volatile uint64_t sequence;
-    int32_t thread_id;
-    char stage[32];
-    char source[kRecentTranslationTextBytes];
-    char translated[kRecentTranslationTextBytes];
-};
-RecentTranslationRecord g_recent_translations[kRecentTranslationSlots] = {};
-std::atomic<uint64_t> g_recent_translation_sequence{0};
-
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t g_font_state_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t g_skill_title_cache_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -3210,34 +3196,6 @@ std::string translation_context_key(const std::string &prefix, const std::string
     return key;
 }
 
-/** 复制不超过 capacity-1 字节的 UTF-8 前缀（不截断多字节字符），换行替换为 '/'。 */
-void copy_recent_translation_text(char *out, size_t capacity, const std::string &text) {
-    size_t limit = text.size() < capacity - 1 ? text.size() : capacity - 1;
-    while (limit > 0 && limit < text.size() &&
-           (static_cast<unsigned char>(text[limit]) & 0xC0U) == 0x80U) {
-        --limit;
-    }
-    for (size_t i = 0; i < limit; ++i) {
-        char value = text[i];
-        out[i] = (value == '\n' || value == '\r') ? '/' : (value == '\t' ? ' ' : value);
-    }
-    out[limit] = '\0';
-}
-
-/** 记录一次实际生效的文本替换，供原生崩溃现场回看最近处理过的文本。 */
-void record_recent_translation(const char *stage, const std::string &source,
-                               const std::string &translated) {
-    uint64_t sequence = g_recent_translation_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
-    RecentTranslationRecord &record =
-            g_recent_translations[sequence % kRecentTranslationSlots];
-    record.sequence = 0;
-    record.thread_id = static_cast<int32_t>(gettid());
-    snprintf(record.stage, sizeof(record.stage), "%s", stage == nullptr ? "-" : stage);
-    copy_recent_translation_text(record.source, sizeof(record.source), source);
-    copy_recent_translation_text(record.translated, sizeof(record.translated), translated);
-    __atomic_store_n(&record.sequence, sequence, __ATOMIC_RELEASE);
-}
-
 void *translate_managed_string(
         void *managed_text, const std::vector<std::string> *formatter_templates = nullptr,
         bool formatter_provenance_incomplete = false,
@@ -3497,9 +3455,6 @@ void *translate_managed_string(
     }
     probe(probe_stage == nullptr ? "replacement-passthrough" : probe_stage,
           translated, replacement != managed_text, formatter_provenance_incomplete);
-    if (replacement != nullptr) {
-        record_recent_translation(probe_stage, source, translated);
-    }
     return replacement == nullptr ? managed_text : replacement;
 }
 
@@ -13780,51 +13735,6 @@ bool install_unity_dlsym_redirect(const char *il2cpp_path) {
 }
 
 }  // namespace
-
-size_t format_limbus_translation_recent(char *out, size_t capacity) {
-    if (out == nullptr || capacity == 0) {
-        return 0;
-    }
-    size_t length = 0;
-    auto append = [&](const char *text) {
-        while (text != nullptr && *text != '\0' && length + 1 < capacity) {
-            out[length++] = *text++;
-        }
-    };
-    auto append_number = [&](uint64_t value) {
-        char digits[24];
-        size_t count = 0;
-        do {
-            digits[count++] = static_cast<char>('0' + value % 10);
-            value /= 10;
-        } while (value != 0 && count < sizeof(digits));
-        while (count > 0 && length + 1 < capacity) {
-            out[length++] = digits[--count];
-        }
-    };
-    uint64_t latest = g_recent_translation_sequence.load(std::memory_order_relaxed);
-    uint64_t oldest = latest > kRecentTranslationSlots ? latest - kRecentTranslationSlots + 1 : 1;
-    for (uint64_t sequence = oldest; sequence <= latest && latest != 0; ++sequence) {
-        const RecentTranslationRecord &record =
-                g_recent_translations[sequence % kRecentTranslationSlots];
-        if (__atomic_load_n(&record.sequence, __ATOMIC_ACQUIRE) != sequence) {
-            continue;
-        }
-        append("  translation recent seq=");
-        append_number(sequence);
-        append(" tid=");
-        append_number(static_cast<uint64_t>(record.thread_id < 0 ? 0 : record.thread_id));
-        append(" stage=");
-        append(record.stage);
-        append(" src=[");
-        append(record.source);
-        append("] dst=[");
-        append(record.translated);
-        append("]\n");
-    }
-    out[length] = '\0';
-    return length;
-}
 
 void configure_limbus_translation_runtime(const char *active_index_pointer) {
     if (active_index_pointer == nullptr || active_index_pointer[0] != '/') {

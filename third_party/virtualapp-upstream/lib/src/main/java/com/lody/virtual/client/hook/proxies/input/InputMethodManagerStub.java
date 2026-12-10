@@ -3,12 +3,15 @@ package com.lody.virtual.client.hook.proxies.input;
 import android.annotation.TargetApi;
 import android.content.Context;
 import android.os.Build;
+import android.os.IBinder;
 import android.os.IInterface;
 
 import com.lody.virtual.client.core.VirtualCore;
 import com.lody.virtual.client.hook.base.BinderInvocationProxy;
 import com.lody.virtual.client.hook.annotations.Inject;
 
+import mirror.android.os.ServiceManager;
+import mirror.com.android.internal.view.IInputMethodManager;
 import mirror.com.android.internal.view.inputmethod.InputMethodManager;
 
 /**
@@ -53,9 +56,28 @@ public class InputMethodManagerStub extends BinderInvocationProxy {
 				return cachedService;
 			}
 		}
-		return InputMethodManager.mService != null
-				? InputMethodManager.mService.get(inputMethodManager)
-				: null;
+		if (InputMethodManager.mService != null && inputMethodManager != null) {
+			IInterface legacyService = InputMethodManager.mService.get(inputMethodManager);
+			if (legacyService != null) {
+				return legacyService;
+			}
+		}
+		// Android 14+ 移除了 InputMethodManager.mService，且进程刚启动时 sServiceCache 尚未初始化，
+		// 必须回退到 ServiceManager 直接构造真实 IInputMethodManager，否则整个输入法代理会静默失效。
+		if (IInputMethodManager.Stub.asInterface != null) {
+			IBinder binder = ServiceManager.getService.call(Context.INPUT_METHOD_SERVICE);
+			if (binder != null) {
+				return IInputMethodManager.Stub.asInterface.call(binder);
+			}
+		}
+		return null;
+	}
+
+	@Override
+	protected void onBindMethods() {
+		super.onBindMethods();
+		// 对所有未显式枚举的 IInputMethodManager 新版方法兜底修正 EditorInfo 与包名参数。
+		getInvocationStub().setDefaultMethodProxy(new MethodProxies.DefaultInputMethodProxy());
 	}
 
 	/**
@@ -65,9 +87,12 @@ public class InputMethodManagerStub extends BinderInvocationProxy {
 	 */
 	@Override
 	public void inject() throws Throwable {
-		Object inputMethodManager = getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
 		IInterface proxyInterface = getInvocationStub().getProxyInterface();
-		if (InputMethodManager.mService != null) {
+		if (proxyInterface == null) {
+			return;
+		}
+		Object inputMethodManager = getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+		if (InputMethodManager.mService != null && inputMethodManager != null) {
 			InputMethodManager.mService.set(inputMethodManager, proxyInterface);
 		}
 		if (mirror.android.view.inputmethod.IInputMethodManagerGlobalInvoker.sServiceCache != null) {

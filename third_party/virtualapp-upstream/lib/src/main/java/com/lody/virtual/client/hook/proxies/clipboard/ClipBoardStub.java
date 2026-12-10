@@ -96,6 +96,9 @@ public class ClipBoardStub extends BinderInvocationProxy {
                         }
                         if (arg instanceof ClipData) {
                             ClipData clipData = (ClipData) arg;
+                            if (clipData.getItemCount() == 0) {
+                                continue;
+                            }
                             CharSequence text = clipData.getItemAt(0).toString();
                             if (TextUtils.isEmpty(text)) {
                                 VLog.e(TAG, getMethodName() + " clip data is null do not cache");

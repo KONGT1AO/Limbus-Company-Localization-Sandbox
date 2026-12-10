@@ -17,6 +17,52 @@ internal enum class VirtualGameLaunchAction {
     START_FRESH
 }
 
+internal data class LiveStubProcess(
+    val pid: Int,
+    val processName: String
+)
+
+internal fun isSessionStubProcessAlive(
+    hostPackageName: String,
+    sessionPid: Int,
+    sessionVpid: Int,
+    liveStubProcesses: List<LiveStubProcess>
+): Boolean {
+    if (sessionPid <= 0 || sessionVpid < 0) {
+        return false
+    }
+    val expectedHost = "$hostPackageName:p$sessionVpid"
+    val expectedDefault = "io.limbuspe.box:p$sessionVpid"
+    return liveStubProcesses.any { process ->
+        process.pid == sessionPid &&
+            (process.processName == expectedHost || process.processName == expectedDefault)
+    }
+}
+
+/**
+ * 综合会话追踪记录与 VirtualApp 服务端状态判断目标游戏是否正在运行。
+ *
+ * 不能把任意 `:p{n}` 进程存活与残存任务卡片等价为游戏存活，因为内置 microG
+ * 同样运行在 `:p{n}` 进程槽位中；必须精确校验游戏会话 PID/槽位，或由服务端按游戏包名确认。
+ */
+internal fun evaluateVirtualGameRunning(
+    liveStubProcesses: List<LiveStubProcess>,
+    hostPackageName: String,
+    sessionPid: Int?,
+    sessionVpid: Int?,
+    serverReportsRunning: () -> Boolean
+): Boolean {
+    if (liveStubProcesses.isEmpty()) {
+        return false
+    }
+    if (sessionPid != null && sessionVpid != null &&
+        isSessionStubProcessAlive(hostPackageName, sessionPid, sessionVpid, liveStubProcesses)
+    ) {
+        return true
+    }
+    return runCatching(serverReportsRunning).getOrDefault(false)
+}
+
 /** 已有任务必须先尝试恢复，避免服务端重启后误判并创建第二个游戏进程。 */
 internal fun selectVirtualGameLaunchAction(
     gameRunning: Boolean,
@@ -278,51 +324,59 @@ private class VirtualAppReflectionBridge(
      * @param packageName 容器内的目标游戏包名。
      * @return 找到并成功恢复任务时返回 `true`。
      */
-    private fun getRunningGameProcesses(): List<ActivityManager.RunningAppProcessInfo> {
+    private fun getRunningStubProcesses(): List<LiveStubProcess> {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             ?: return emptyList()
         val hostPkg = context.packageName
         return runCatching {
-            activityManager.runningAppProcesses?.filter { info ->
-                info.processName.startsWith("$hostPkg:p") || info.processName.startsWith("io.limbuspe.box:p")
+            activityManager.runningAppProcesses?.mapNotNull { info ->
+                val name = info.processName ?: return@mapNotNull null
+                if (name.startsWith("$hostPkg:p") || name.startsWith("io.limbuspe.box:p")) {
+                    LiveStubProcess(pid = info.pid, processName = name)
+                } else {
+                    null
+                }
             } ?: emptyList()
         }.getOrDefault(emptyList())
     }
 
     fun isGameRunning(packageName: String): Boolean {
-        val liveGameProcesses = getRunningGameProcesses()
-        if (liveGameProcesses.isEmpty()) {
+        val liveStubProcesses = getRunningStubProcesses()
+        if (liveStubProcesses.isEmpty()) {
             return false
         }
         val session = LimbusGameSessionTracker.get().readSession(context)
-        if (session != null && session.isValid) {
-            val sessionProcAlive = liveGameProcesses.any { it.pid == session.pid }
-            if (sessionProcAlive) {
-                return true
+        val validSession = session?.takeIf { it.isValid }
+        if (validSession != null &&
+            !isSessionStubProcessAlive(context.packageName, validSession.pid, validSession.vpid, liveStubProcesses)
+        ) {
+            LimbusGameSessionTracker.get().clearSessionIfMatchingPid(context, validSession.pid)
+        }
+        return evaluateVirtualGameRunning(
+            liveStubProcesses = liveStubProcesses,
+            hostPackageName = context.packageName,
+            sessionPid = validSession?.pid,
+            sessionVpid = validSession?.vpid,
+            serverReportsRunning = {
+                runCatching {
+                    val managerClass = Class.forName("com.lody.virtual.client.ipc.VActivityManager")
+                    val manager = managerClass.getMethod("get").invoke(null)
+                    managerClass.getMethod(
+                        "isAppRunning",
+                        String::class.java,
+                        Int::class.javaPrimitiveType,
+                        Boolean::class.javaPrimitiveType
+                    ).invoke(manager, packageName, 0, false) == true
+                }.onFailure { error ->
+                    Log.w(TAG, "Unable to query running VirtualApp game package=$packageName", error)
+                }.getOrDefault(false)
             }
-        }
-        val hasTask = findExistingGameTask(packageName) != null
-        if (hasTask && liveGameProcesses.isNotEmpty()) {
-            return true
-        }
-        return runCatching {
-            val managerClass = Class.forName("com.lody.virtual.client.ipc.VActivityManager")
-            val manager = managerClass.getMethod("get").invoke(null)
-            managerClass.getMethod(
-                "isAppRunning",
-                String::class.java,
-                Int::class.javaPrimitiveType,
-                Boolean::class.javaPrimitiveType
-            ).invoke(manager, packageName, 0, false) == true
-        }.onFailure { error ->
-            Log.w(TAG, "Unable to query running VirtualApp game package=$packageName", error)
-        }.getOrDefault(liveGameProcesses.isNotEmpty())
+        )
     }
 
     fun resumeExistingGameTask(packageName: String): Boolean {
-        val liveGameProcesses = getRunningGameProcesses()
-        if (liveGameProcesses.isEmpty()) {
-            Log.w(TAG, "resumeExistingGameTask: no :p{n} game process alive for $packageName")
+        if (!isGameRunning(packageName)) {
+            Log.w(TAG, "resumeExistingGameTask: game process not alive for $packageName")
             return false
         }
         val existingTask = findExistingGameTask(packageName)
@@ -385,9 +439,8 @@ private class VirtualAppReflectionBridge(
     private fun discardStaleGameTasks(packageName: String): Int {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             ?: return 0
-        val liveGameProcesses = getRunningGameProcesses()
-        if (liveGameProcesses.isNotEmpty()) {
-            Log.i(TAG, "Preserve game tasks because ${liveGameProcesses.size} game processes are still alive")
+        if (isGameRunning(packageName)) {
+            Log.i(TAG, "Preserve game tasks because game process is still alive package=$packageName")
             return 0
         }
         return runCatching {
@@ -528,6 +581,7 @@ private class VirtualAppReflectionBridge(
         val instance = manager.getMethod("get").invoke(null)
         manager.getMethod("killAppByPkg", String::class.java, Int::class.javaPrimitiveType)
             .invoke(instance, packageName, 0)
+        LimbusGameSessionTracker.get().clearSession(context)
         val running = manager.getMethod("isAppRunning", String::class.java,
             Int::class.javaPrimitiveType, Boolean::class.javaPrimitiveType)
         repeat(40) {
