@@ -78,6 +78,7 @@ import com.example.limbuszhcn.update.IncrementalPatchUiState
 import com.example.limbuszhcn.update.LauncherUpdateRelease
 import com.example.limbuszhcn.update.LauncherUpdateState
 import com.example.limbuszhcn.update.TranslationSource
+import com.example.limbuszhcn.update.TranslationSourceCheckState
 import com.example.limbuszhcn.update.TranslationSourceKind
 import com.example.limbuszhcn.update.TranslationSourceStore
 import java.io.File
@@ -116,6 +117,12 @@ internal fun LimbusPeScreenRedesign(
     compatibilityReport: DeviceCompatibilityReport,
     translationSources: List<TranslationSource> = TranslationSourceStore.BUILTIN_SOURCES,
     selectedTranslationSource: TranslationSource = TranslationSourceStore.DEFAULT_SOURCE,
+    translationSourceCheckState: TranslationSourceCheckState = TranslationSourceCheckState.Idle,
+    showTranslationUpdateBadge: Boolean = false,
+    autoCheckTranslationSourceEnabled: Boolean = false,
+    onToggleAutoCheckTranslationSource: (Boolean) -> Unit = {},
+    onOpenTranslationTab: () -> Unit = {},
+    onCheckTranslationSourceUpdateClick: () -> Unit = {},
     incrementalPatchState: IncrementalPatchUiState = IncrementalPatchUiState.Idle,
     busy: Boolean,
     busyMessage: String,
@@ -196,9 +203,14 @@ internal fun LimbusPeScreenRedesign(
                 launchHint = launchHint,
                 busy = busy,
                 gameRunning = gameRunning,
+                showTranslationUpdateBadge = showTranslationUpdateBadge &&
+                    (showSettings || selectedTab != HostTab.Translation),
                 onTabSelected = { tab ->
                     showSettings = false
                     selectedTab = tab
+                    if (tab == HostTab.Translation) {
+                        onOpenTranslationTab()
+                    }
                 },
                 onLaunchGameClick = onLaunchGameClick,
                 onRestartGameClick = onRestartGameClick
@@ -219,6 +231,8 @@ internal fun LimbusPeScreenRedesign(
                     onSelectAppIcon = onSelectAppIcon,
                     screenOrientationMode = screenOrientationMode,
                     onScreenOrientationModeChange = onScreenOrientationModeChange,
+                    autoCheckTranslationSourceEnabled = autoCheckTranslationSourceEnabled,
+                    onToggleAutoCheckTranslationSource = onToggleAutoCheckTranslationSource,
                     launcherUpdateState = launcherUpdateState,
                     onCheckLauncherUpdateClick = onCheckLauncherUpdateClick,
                     onDownloadLauncherUpdateClick = onDownloadLauncherUpdateClick,
@@ -251,6 +265,7 @@ internal fun LimbusPeScreenRedesign(
                         hasDropInAccess = hasDropInAccess,
                         translationSources = translationSources,
                         selectedTranslationSource = selectedTranslationSource,
+                        translationSourceCheckState = translationSourceCheckState,
                         incrementalPatchState = incrementalPatchState,
                         onToggleTranslationEnabled = onToggleTranslationEnabled,
                         onSelectTranslationSource = onSelectTranslationSource,
@@ -258,6 +273,7 @@ internal fun LimbusPeScreenRedesign(
                         onUpdateTranslationSource = onUpdateTranslationSource,
                         onDeleteTranslationSource = onDeleteTranslationSource,
                         onPullFromGithubClick = onPullFromGithubClick,
+                        onCheckTranslationSourceUpdateClick = onCheckTranslationSourceUpdateClick,
                         onCheckIncrementalPatchClick = onCheckIncrementalPatchClick,
                         onApplyIncrementalPatchClick = onApplyIncrementalPatchClick,
                         onManagePacksClick = onManagePacksClick,
@@ -474,6 +490,7 @@ private fun TerminalBottomBar(
     launchHint: String,
     busy: Boolean,
     gameRunning: Boolean,
+    showTranslationUpdateBadge: Boolean = false,
     onTabSelected: (HostTab) -> Unit,
     onLaunchGameClick: () -> Unit,
     onRestartGameClick: () -> Unit
@@ -540,7 +557,8 @@ private fun TerminalBottomBar(
             ) {
                 HostTab.values().forEach { tab ->
                     val selected = tab == selectedTab
-                    Column(
+                    val showDot = tab == HostTab.Translation && showTranslationUpdateBadge
+                    Box(
                         modifier = Modifier
                             .weight(1f)
                             .clip(RoundedCornerShape(6.dp))
@@ -550,23 +568,38 @@ private fun TerminalBottomBar(
                             )
                             .clickable { onTabSelected(tab) }
                             .padding(vertical = 8.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(1.dp)
+                        contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = tab.index,
-                            color = if (selected) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace
-                        )
-                        Text(
-                            text = tab.label,
-                            color = if (selected) MaterialTheme.colorScheme.onSurface
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                        )
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(1.dp)
+                        ) {
+                            Text(
+                                text = tab.index,
+                                color = if (selected) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            Text(
+                                text = tab.label,
+                                color = if (selected) MaterialTheme.colorScheme.onSurface
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                            )
+                        }
+                        if (showDot) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(top = 4.dp, end = 12.dp)
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primary)
+                                    .border(1.5.dp, MaterialTheme.colorScheme.surface, CircleShape)
+                            )
+                        }
                     }
                 }
             }
@@ -801,6 +834,7 @@ private fun TranslationPage(
     hasDropInAccess: Boolean = true,
     translationSources: List<TranslationSource>,
     selectedTranslationSource: TranslationSource,
+    translationSourceCheckState: TranslationSourceCheckState,
     incrementalPatchState: IncrementalPatchUiState,
     onToggleTranslationEnabled: (Boolean) -> Unit,
     onSelectTranslationSource: (String) -> Unit,
@@ -808,6 +842,7 @@ private fun TranslationPage(
     onUpdateTranslationSource: (id: String, name: String, url: String) -> String?,
     onDeleteTranslationSource: (String) -> Unit,
     onPullFromGithubClick: () -> Unit,
+    onCheckTranslationSourceUpdateClick: () -> Unit,
     onCheckIncrementalPatchClick: () -> Unit,
     onApplyIncrementalPatchClick: (GitHubPackReleaseInfo) -> Unit,
     onManagePacksClick: () -> Unit = {},
@@ -990,13 +1025,84 @@ private fun TranslationPage(
                             style = MaterialTheme.typography.bodySmall
                         )
                     }
-                    Button(
-                        onClick = onPullFromGithubClick,
-                        enabled = !busy,
-                        shape = ControlShape,
+                    val activeSourceCheck = when (translationSourceCheckState) {
+                        is TranslationSourceCheckState.Checking ->
+                            translationSourceCheckState.takeIf { it.sourceId == selectedTranslationSource.id }
+                        is TranslationSourceCheckState.UpdateAvailable ->
+                            translationSourceCheckState.takeIf { it.info.sourceId == selectedTranslationSource.id }
+                        is TranslationSourceCheckState.UpToDate ->
+                            translationSourceCheckState.takeIf { it.info.sourceId == selectedTranslationSource.id }
+                        is TranslationSourceCheckState.Error ->
+                            translationSourceCheckState.takeIf { it.sourceId == selectedTranslationSource.id }
+                        TranslationSourceCheckState.Idle -> null
+                    }
+                    when (activeSourceCheck) {
+                        is TranslationSourceCheckState.Checking -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Text(
+                                    text = "正在检查「${selectedTranslationSource.name}」最新版本...",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
+
+                        is TranslationSourceCheckState.UpdateAvailable -> {
+                            Surface(
+                                shape = CutCornerShape(topEnd = 8.dp, bottomStart = 8.dp),
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                                border = BorderStroke(
+                                    1.dp,
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "发现新版本：${activeSourceCheck.info.displayVersion}（${activeSourceCheck.info.assetName}），点击下方按钮即可更新。",
+                                    color = MaterialTheme.colorScheme.primary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
+
+                        is TranslationSourceCheckState.UpToDate -> {
+                            InfoStrip("当前已是最新全量版本（远端 ${activeSourceCheck.info.displayVersion}）")
+                        }
+
+                        is TranslationSourceCheckState.Error -> {
+                            InfoStrip(activeSourceCheck.message)
+                        }
+
+                        else -> Unit
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("在线下载并更新全量汉化")
+                        Button(
+                            onClick = onPullFromGithubClick,
+                            enabled = !busy,
+                            shape = ControlShape,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("在线下载并更新全量汉化")
+                        }
+                        OutlinedButton(
+                            onClick = onCheckTranslationSourceUpdateClick,
+                            enabled = !busy && activeSourceCheck !is TranslationSourceCheckState.Checking,
+                            shape = ControlShape
+                        ) {
+                            Text("检查")
+                        }
                     }
                 }
 
@@ -1562,6 +1668,8 @@ private fun SettingsPage(
     onSelectAppIcon: (AppIconPreset) -> Unit,
     screenOrientationMode: Int,
     onScreenOrientationModeChange: (Int) -> Unit,
+    autoCheckTranslationSourceEnabled: Boolean,
+    onToggleAutoCheckTranslationSource: (Boolean) -> Unit,
     launcherUpdateState: LauncherUpdateState,
     onCheckLauncherUpdateClick: () -> Unit,
     onDownloadLauncherUpdateClick: (LauncherUpdateRelease) -> Unit,
@@ -1595,7 +1703,7 @@ private fun SettingsPage(
                 PageHeading(
                     index = "SET",
                     title = "终端设置",
-                    subtitle = "管理启动器更新、游戏横屏朝向与应用图标。"
+                    subtitle = "管理启动器更新、汉化提醒、横屏朝向与应用图标。"
                 )
 
                 SectionCard(
@@ -1806,6 +1914,43 @@ private fun SettingsPage(
                                 }
                             }
                         }
+                    }
+                }
+
+                SectionCard(
+                    title = "汉化源更新提醒",
+                    badge = if (autoCheckTranslationSourceEnabled) "已开启" else "已关闭"
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "自动检查汉化源更新",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (autoCheckTranslationSourceEnabled) {
+                                    "启动时静默检查当前在线汉化源与增量补丁，有新版本将在「02 汉化」显示红点（进入即消）"
+                                } else {
+                                    "默认关闭，不产生红点打扰；关闭时仍可在「02 汉化」手动点击检查"
+                                },
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Switch(
+                            checked = autoCheckTranslationSourceEnabled,
+                            onCheckedChange = onToggleAutoCheckTranslationSource,
+                            enabled = !busy
+                        )
                     }
                 }
 

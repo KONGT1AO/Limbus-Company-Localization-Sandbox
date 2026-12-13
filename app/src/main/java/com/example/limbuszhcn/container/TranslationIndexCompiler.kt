@@ -964,7 +964,7 @@ internal class TranslationIndexStore(private val root: Path) {
         /**
          * 索引布局或选择策略变化时递增，启动前可据此强制重建旧缓存。
          */
-        internal const val COMPILER_VERSION = "keyword-rich-text-v4"
+        internal const val COMPILER_VERSION = "anchored-anonymous-v5"
         private val INDEX_MAGIC = byteArrayOf('L'.code.toByte(), 'Z'.code.toByte(), 'T'.code.toByte(), 'I'.code.toByte(), '1'.code.toByte(), 0)
     }
 }

@@ -93,6 +93,7 @@ import com.example.limbuszhcn.ui.theme.LimbusZhCNTheme
 import com.example.limbuszhcn.update.GeminiLangPackImporter
 import com.example.limbuszhcn.update.GitHubPackAssetMode
 import com.example.limbuszhcn.update.GitHubPackReleaseInfo
+import com.example.limbuszhcn.update.GitHubTranslationReleaseClient
 import com.example.limbuszhcn.update.IncrementalPatchUiState
 import com.example.limbuszhcn.update.LauncherSelfUpdateManager
 import com.example.limbuszhcn.update.LauncherSelfUpdatePolicy
@@ -100,8 +101,11 @@ import com.example.limbuszhcn.update.LauncherUpdateRelease
 import com.example.limbuszhcn.update.LauncherUpdateState
 import com.example.limbuszhcn.update.MultiSourceGitHubClient
 import com.example.limbuszhcn.update.TranslationSource
+import com.example.limbuszhcn.update.TranslationSourceCheckState
 import com.example.limbuszhcn.update.TranslationSourceKind
+import com.example.limbuszhcn.update.TranslationSourceLatestInfo
 import com.example.limbuszhcn.update.TranslationSourceStore
+import com.example.limbuszhcn.update.TranslationSourceUpdatePolicy
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -259,6 +263,19 @@ class MainActivity : ComponentActivity() {
             var selectedTranslationSource by remember {
                 mutableStateOf(translationSourceStore.selectedSource())
             }
+            var autoCheckTranslationSourceEnabled by remember {
+                mutableStateOf(preferences.getBoolean(KEY_AUTO_CHECK_TRANSLATION_SOURCE, false))
+            }
+            var translationSourceCheckState by remember {
+                mutableStateOf<TranslationSourceCheckState>(TranslationSourceCheckState.Idle)
+            }
+            var acknowledgedTranslationUpdateKeys by remember {
+                mutableStateOf(
+                    preferences.getStringSet(KEY_ACK_TRANSLATION_UPDATE_KEYS, emptySet())
+                        ?.toSet()
+                        .orEmpty()
+                )
+            }
             var incrementalPatchState by remember {
                 mutableStateOf<IncrementalPatchUiState>(IncrementalPatchUiState.Idle)
             }
@@ -310,6 +327,30 @@ class MainActivity : ComponentActivity() {
                 currentVersionCode = BuildConfig.VERSION_CODE.toLong(),
                 acknowledgedUpdateKey = acknowledgedUpdateKey
             )
+            val currentLocalTranslationVersion = lastInstall?.version ?: cachedMeta?.version
+            val hasBaseTranslationPack = cachedMeta != null || lastInstall != null
+            val pendingTranslationReminderKeys = TranslationSourceUpdatePolicy.pendingReminderKeys(
+                autoCheckEnabled = autoCheckTranslationSourceEnabled,
+                fullCheckState = translationSourceCheckState,
+                selectedSourceId = selectedTranslationSource.id,
+                incrementalRelease = latestIncrementalRelease,
+                hasBasePack = hasBaseTranslationPack,
+                localVersion = currentLocalTranslationVersion,
+                acknowledgedKeys = acknowledgedTranslationUpdateKeys
+            )
+            val showTranslationUpdateBadge = pendingTranslationReminderKeys.isNotEmpty()
+
+            fun acknowledgeTranslationUpdateKeys(keys: Set<String>) {
+                if (keys.isEmpty()) return
+                val merged = TranslationSourceUpdatePolicy.mergeAcknowledgedKeys(
+                    acknowledgedTranslationUpdateKeys,
+                    keys
+                )
+                acknowledgedTranslationUpdateKeys = merged
+                preferences.edit()
+                    .putStringSet(KEY_ACK_TRANSLATION_UPDATE_KEYS, HashSet(merged))
+                    .apply()
+            }
 
             fun launchApkInstall(apkFile: File) {
                 if (!apkFile.isFile) {
@@ -430,6 +471,88 @@ class MainActivity : ComponentActivity() {
                 }.start()
             }
 
+            fun checkSelectedTranslationSourceUpdate(
+                source: TranslationSource = selectedTranslationSource,
+                silent: Boolean
+            ) {
+                val currentCheck = translationSourceCheckState
+                if (currentCheck is TranslationSourceCheckState.Checking && currentCheck.sourceId == source.id) {
+                    return
+                }
+                if (!silent) {
+                    translationSourceCheckState = TranslationSourceCheckState.Checking(source.id)
+                }
+                Thread {
+                    val result = runCatching {
+                        if (source.kind == TranslationSourceKind.ZERO_ASSOCIATION) {
+                            val release = GitHubTranslationReleaseClient(source.releaseUrl).fetchRelease()
+                            val versionStr = release.version.toString()
+                            val assetName = release.assetUrl.substringAfterLast('/').ifBlank {
+                                "LimbusLocalize_$versionStr"
+                            }
+                            TranslationSourceLatestInfo(
+                                sourceId = source.id,
+                                sourceName = source.name,
+                                tagName = versionStr,
+                                normalizedVersion = versionStr,
+                                assetName = assetName
+                            )
+                        } else {
+                            val release = multiSourceGitHubClient.fetchLatestPackRelease(
+                                releaseUrl = source.releaseUrl,
+                                mode = GitHubPackAssetMode.FULL
+                            )
+                            TranslationSourceLatestInfo(
+                                sourceId = source.id,
+                                sourceName = source.name,
+                                tagName = release.tagName,
+                                normalizedVersion = release.normalizedVersion,
+                                assetName = release.assetName,
+                                publishedAt = release.publishedAt
+                            )
+                        }
+                    }
+                    runOnUiThread {
+                        if (selectedTranslationSource.id != source.id) {
+                            return@runOnUiThread
+                        }
+                        result.fold(
+                            onSuccess = { latest ->
+                                preferences.edit()
+                                    .putLong(KEY_LAST_TRANSLATION_SOURCE_CHECK_MS, System.currentTimeMillis())
+                                    .apply()
+                                val localVer = lastInstall?.version ?: cachedMeta?.version
+                                val newer = TranslationSourceUpdatePolicy.isRemoteVersionNewer(
+                                    remoteVersionRaw = latest.normalizedVersion,
+                                    localVersionRaw = localVer
+                                )
+                                translationSourceCheckState = if (newer) {
+                                    TranslationSourceCheckState.UpdateAvailable(latest, localVer)
+                                } else {
+                                    TranslationSourceCheckState.UpToDate(latest, localVer)
+                                }
+                                if (!silent) {
+                                    acknowledgeTranslationUpdateKeys(setOf(latest.updateKey))
+                                }
+                            },
+                            onFailure = { error ->
+                                PersistentDiagnosticLog.warn(
+                                    TAG,
+                                    "Translation source update check failed source=${source.id} silent=$silent",
+                                    error
+                                )
+                                if (!silent) {
+                                    translationSourceCheckState = TranslationSourceCheckState.Error(
+                                        sourceId = source.id,
+                                        message = "检查失败：${error.userMessage()}（请确认设备可访问 GitHub 后重试）"
+                                    )
+                                }
+                            }
+                        )
+                    }
+                }.start()
+            }
+
             LaunchedEffect(Unit) {
                 Thread {
                     runCatching {
@@ -440,6 +563,18 @@ class MainActivity : ComponentActivity() {
                     checkLauncherUpdate(silent = true)
                 }
                 checkMeowphistoIncrementalPatch(silent = true)
+                val lastSourceCheckMs = preferences.getLong(KEY_LAST_TRANSLATION_SOURCE_CHECK_MS, 0L)
+                if (TranslationSourceUpdatePolicy.shouldRunAutoCheck(
+                        autoCheckEnabled = autoCheckTranslationSourceEnabled,
+                        nowMs = System.currentTimeMillis(),
+                        lastCheckMs = lastSourceCheckMs
+                    )
+                ) {
+                    checkSelectedTranslationSourceUpdate(
+                        source = selectedTranslationSource,
+                        silent = true
+                    )
+                }
             }
 
             fun scheduleForegroundGameStateRecheck(refreshToken: Long) {
@@ -901,6 +1036,36 @@ class MainActivity : ComponentActivity() {
                     compatibilityReport = compatibilityReport,
                     translationSources = translationSources,
                     selectedTranslationSource = selectedTranslationSource,
+                    translationSourceCheckState = translationSourceCheckState,
+                    showTranslationUpdateBadge = showTranslationUpdateBadge,
+                    autoCheckTranslationSourceEnabled = autoCheckTranslationSourceEnabled,
+                    onToggleAutoCheckTranslationSource = { enabled ->
+                        autoCheckTranslationSourceEnabled = enabled
+                        preferences.edit()
+                            .putBoolean(KEY_AUTO_CHECK_TRANSLATION_SOURCE, enabled)
+                            .apply()
+                        if (enabled) {
+                            message = "已开启自动检查汉化源更新，正在后台检查最新版本..."
+                            checkSelectedTranslationSourceUpdate(
+                                source = selectedTranslationSource,
+                                silent = true
+                            )
+                            if (latestIncrementalRelease == null) {
+                                checkMeowphistoIncrementalPatch(silent = true)
+                            }
+                        } else {
+                            message = "已关闭自动检查汉化源更新（仍可在「02 汉化」手动点击检查）"
+                        }
+                    },
+                    onOpenTranslationTab = {
+                        acknowledgeTranslationUpdateKeys(pendingTranslationReminderKeys)
+                    },
+                    onCheckTranslationSourceUpdateClick = {
+                        checkSelectedTranslationSourceUpdate(
+                            source = selectedTranslationSource,
+                            silent = false
+                        )
+                    },
                     incrementalPatchState = incrementalPatchState,
                     busy = busy,
                     busyMessage = busyMessage,
@@ -1058,7 +1223,11 @@ class MainActivity : ComponentActivity() {
                             val selected = translationSourceStore.selectSource(sourceId)
                             translationSources = translationSourceStore.loadSources()
                             selectedTranslationSource = selected
+                            translationSourceCheckState = TranslationSourceCheckState.Idle
                             message = "已切换在线汉化源为「${selected.name}」"
+                            if (autoCheckTranslationSourceEnabled) {
+                                checkSelectedTranslationSourceUpdate(source = selected, silent = true)
+                            }
                         }.onFailure { error ->
                             message = error.userMessage()
                         }
@@ -1068,7 +1237,11 @@ class MainActivity : ComponentActivity() {
                             val added = translationSourceStore.addCustomSource(name, url)
                             translationSources = translationSourceStore.loadSources()
                             selectedTranslationSource = added
+                            translationSourceCheckState = TranslationSourceCheckState.Idle
                             message = "已添加并切换至汉化源「${added.name}」"
+                            if (autoCheckTranslationSourceEnabled) {
+                                checkSelectedTranslationSourceUpdate(source = added, silent = true)
+                            }
                             null
                         }.getOrElse { error ->
                             error.userMessage()
@@ -1079,6 +1252,12 @@ class MainActivity : ComponentActivity() {
                             val updated = translationSourceStore.updateCustomSource(id, name, url)
                             translationSources = translationSourceStore.loadSources()
                             selectedTranslationSource = translationSourceStore.selectedSource()
+                            if (selectedTranslationSource.id == id) {
+                                translationSourceCheckState = TranslationSourceCheckState.Idle
+                                if (autoCheckTranslationSourceEnabled) {
+                                    checkSelectedTranslationSourceUpdate(source = selectedTranslationSource, silent = true)
+                                }
+                            }
                             message = "已更新汉化源「${updated.name}」"
                             null
                         }.getOrElse { error ->
@@ -1090,16 +1269,21 @@ class MainActivity : ComponentActivity() {
                             val fallback = translationSourceStore.deleteCustomSource(sourceId)
                             translationSources = translationSourceStore.loadSources()
                             selectedTranslationSource = fallback
+                            translationSourceCheckState = TranslationSourceCheckState.Idle
                             message = "已删除自定义汉化源，当前使用「${fallback.name}」"
+                            if (autoCheckTranslationSourceEnabled) {
+                                checkSelectedTranslationSourceUpdate(source = fallback, silent = true)
+                            }
                         }.onFailure { error ->
                             message = error.userMessage()
                         }
                     },
                     onPullFromGithubClick = {
                         val source = selectedTranslationSource
+                        acknowledgeTranslationUpdateKeys(pendingTranslationReminderKeys)
                         runTask("正在从「${source.name}」下载并更新全量汉化...") {
                             val installer = createInstaller()
-                            if (source.kind == TranslationSourceKind.ZERO_ASSOCIATION) {
+                            val resultMsg = if (source.kind == TranslationSourceKind.ZERO_ASSOCIATION) {
                                 require(readContainerStatus().gameImported) { "请先点击一次启动或同步正版游戏以初始化容器" }
                                 val summary = installer.installFromGitHub(
                                     releaseUrl = source.releaseUrl,
@@ -1133,6 +1317,18 @@ class MainActivity : ComponentActivity() {
                                     "已从「${source.name}」下载全量汉化 v${imported.version}（开启汉化开关后生效）"
                                 }
                             }
+                            runOnUiThread {
+                                val currentCheck = translationSourceCheckState
+                                if (currentCheck is TranslationSourceCheckState.UpdateAvailable &&
+                                    currentCheck.info.sourceId == source.id
+                                ) {
+                                    translationSourceCheckState = TranslationSourceCheckState.UpToDate(
+                                        info = currentCheck.info,
+                                        localVersion = currentCheck.info.normalizedVersion
+                                    )
+                                }
+                            }
+                            resultMsg
                         }
                     },
                     onCheckIncrementalPatchClick = {
@@ -1890,6 +2086,9 @@ class MainActivity : ComponentActivity() {
         private const val EXTRA_MICROG_APK_URLS = "microg_apk_urls"
         private const val KEY_GITHUB_RELEASE_URL = "github_release_url"
         private const val KEY_TRANSLATION_ENABLED = "translation_enabled"
+        private const val KEY_AUTO_CHECK_TRANSLATION_SOURCE = "auto_check_translation_source_updates"
+        private const val KEY_LAST_TRANSLATION_SOURCE_CHECK_MS = "last_translation_source_auto_check_ms"
+        private const val KEY_ACK_TRANSLATION_UPDATE_KEYS = "ack_translation_source_update_keys"
         private const val KEY_NOTIFICATION_PERMISSION_REQUESTED = "notification_permission_requested"
         private const val LEGACY_KEY_RELAY_BASE_URL = "relay_base_url"
         private const val LEGACY_KEY_TOKEN = "token"

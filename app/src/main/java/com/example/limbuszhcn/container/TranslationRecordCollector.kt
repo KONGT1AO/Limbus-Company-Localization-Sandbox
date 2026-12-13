@@ -75,22 +75,38 @@ internal class TranslationRecordCollector(private val audit: Boolean = false) {
             }
             is JSONArray -> {
                 val translated = translation as? JSONArray
-                val byId = linkedMapOf<String, MutableList<JSONObject>>()
-                for (index in 0 until (translated?.length() ?: 0)) {
-                    val item = translated?.optJSONObject(index) ?: continue
-                    identity(item)?.let { id -> byId.getOrPut(id) { mutableListOf() } += item }
+                val sourceIds = Array(original.length()) { index ->
+                    original.optJSONObject(index)?.let(::identity)
                 }
-                val sourceCounts = (0 until original.length()).mapNotNull {
-                    original.optJSONObject(it)?.let(::identity)
-                }.groupingBy { it }.eachCount()
-                // 父数组只要有一侧使用稳定标识，无标识条目就不能借用当前位置。
-                // 双方完全没有标识时也必须等长，否则插入/删除一项会让后续文本整体错位。
+                val targetIds = Array(translated?.length() ?: 0) { index ->
+                    translated?.optJSONObject(index)?.let(::identity)
+                }
+                val byId = linkedMapOf<String, MutableList<JSONObject>>()
+                for (index in targetIds.indices) {
+                    val item = translated?.optJSONObject(index) ?: continue
+                    targetIds[index]?.let { id -> byId.getOrPut(id) { mutableListOf() } += item }
+                }
+                val sourceCounts = sourceIds.filterNotNull().groupingBy { it }.eachCount()
+                // 双方完全没有标识时必须等长才能直接按位置配对；
+                // 混合数组中漏写 ID 的匿名对象，仅在两侧前后唯一共享锚点区间等长且骨架逐位一致时配对。
                 val canPairByPosition = translated != null &&
                     original.length() == translated.length() && sourceCounts.isEmpty() && byId.isEmpty()
+                val anchoredAnonymousTargets = if (!canPairByPosition && translated != null) {
+                    pairAnchoredAnonymousObjects(
+                        original = original,
+                        translated = translated,
+                        sourceIds = sourceIds,
+                        targetIds = targetIds,
+                        sourceCounts = sourceCounts,
+                        byId = byId
+                    )
+                } else {
+                    emptyMap()
+                }
                 val occurrences = mutableMapOf<String, Int>()
                 for (index in 0 until original.length()) {
                     val source = original.opt(index)
-                    val sourceId = (source as? JSONObject)?.let(::identity)
+                    val sourceId = sourceIds[index]
                     val target = if (sourceId != null) {
                         val occurrence = occurrences[sourceId] ?: 0
                         occurrences[sourceId] = occurrence + 1
@@ -99,7 +115,11 @@ internal class TranslationRecordCollector(private val audit: Boolean = false) {
                         // occurrence only when both sides contain the same number of that ID.
                         // 重复标识仍按同组次序配对；数量变化时保留缺项，不能猜测被删掉的位置。
                         candidates?.takeIf { it.size == sourceCounts[sourceId] }?.getOrNull(occurrence)
-                    } else if (canPairByPosition) translated?.opt(index) else null
+                    } else if (canPairByPosition) {
+                        translated?.opt(index)
+                    } else {
+                        anchoredAnonymousTargets[index]
+                    }
                     when {
                         source is JSONObject || source is JSONArray ->
                             if (target != null || audit) walk(source, target, path, "$context[$index]", parentField, output)
@@ -125,6 +145,77 @@ internal class TranslationRecordCollector(private val audit: Boolean = false) {
         // 未审核的含假名字段只供审计定位，不能因为发现日文就自动加入生产白名单。
         val unreviewed = audit && !display && source.any { it in '\u3040'..'\u30ff' } && source != target
         return (display && (target is String || audit)) || unreviewed
+    }
+
+    /**
+     * 在混合稳定标识数组中，按“前后唯一共享锚点区间”安全配对两侧均缺失标识的匿名对象。
+     *
+     * 仅当同一对相邻唯一锚点（或数组首/尾）之间的源段与译段顺序一致、长度严格相等、
+     * 段内标识骨架逐位一致，且对应匿名对象均无说话人 `model` 冲突时才建立配对。
+     */
+    private fun pairAnchoredAnonymousObjects(
+        original: JSONArray,
+        translated: JSONArray,
+        sourceIds: Array<String?>,
+        targetIds: Array<String?>,
+        sourceCounts: Map<String, Int>,
+        byId: Map<String, List<JSONObject>>
+    ): Map<Int, JSONObject> {
+        val uniqueTargetIndex = hashMapOf<String, Int>()
+        for (index in targetIds.indices) {
+            val id = targetIds[index] ?: continue
+            if (byId[id]?.size == 1 && sourceCounts[id] == 1) {
+                uniqueTargetIndex[id] = index
+            }
+        }
+        if (uniqueTargetIndex.isEmpty()) {
+            return emptyMap()
+        }
+        val anchorPairs = mutableListOf<Pair<Int, Int>>()
+        anchorPairs += (-1 to -1)
+        for (index in sourceIds.indices) {
+            val id = sourceIds[index] ?: continue
+            val targetIndex = uniqueTargetIndex[id] ?: continue
+            anchorPairs += (index to targetIndex)
+        }
+        anchorPairs += (original.length() to translated.length())
+
+        val paired = hashMapOf<Int, JSONObject>()
+        for (seg in 0 until anchorPairs.size - 1) {
+            val (srcLeft, dstLeft) = anchorPairs[seg]
+            val (srcRight, dstRight) = anchorPairs[seg + 1]
+            val srcSpan = srcRight - srcLeft - 1
+            val dstSpan = dstRight - dstLeft - 1
+            if (srcSpan <= 0 || srcSpan != dstSpan || dstLeft >= dstRight) {
+                continue
+            }
+            var skeletonMatches = true
+            for (offset in 0 until srcSpan) {
+                if (sourceIds[srcLeft + 1 + offset] != targetIds[dstLeft + 1 + offset]) {
+                    skeletonMatches = false
+                    break
+                }
+            }
+            if (!skeletonMatches) {
+                continue
+            }
+            for (offset in 0 until srcSpan) {
+                val srcIdx = srcLeft + 1 + offset
+                val dstIdx = dstLeft + 1 + offset
+                if (sourceIds[srcIdx] != null || targetIds[dstIdx] != null) {
+                    continue
+                }
+                val srcObj = original.optJSONObject(srcIdx) ?: continue
+                val dstObj = translated.optJSONObject(dstIdx) ?: continue
+                val srcModel = (srcObj.opt("model") as? String)?.trim().orEmpty()
+                val dstModel = (dstObj.opt("model") as? String)?.trim().orEmpty()
+                if (srcModel.isNotEmpty() && dstModel.isNotEmpty() && srcModel != dstModel) {
+                    continue
+                }
+                paired[srcIdx] = dstObj
+            }
+        }
+        return paired
     }
 
     /**

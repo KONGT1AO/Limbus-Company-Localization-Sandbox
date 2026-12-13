@@ -61,6 +61,65 @@ class TranslationRecordCollectorTest {
         assertEquals(listOf("第一", "", ""), audit.map { it.translation })
     }
 
+    /** 官方剧情表在稳定 ID 之间或结尾漏写 id 时，若两侧锚点区间等长且一致则应安全配对（如 S1004B/S1005B/S1039I2）。 */
+    @Test
+    fun pairsAnchoredAnonymousStoryLinesBetweenAndAfterStableIds() {
+        val source = """{"dataList":[
+            {"id":216,"model":"히스클리프","content":"…白髪、あいつに何か恨みでもあったのか？"},
+            {"model":"로쟈","content":"ただでさえ良くなかった空気が、どんどん悪くなってる気がする…。"},
+            {"id":218,"model":"싱클레어","content":"でも…でも…でも…！"},
+            {"content":"私たちは一列に並ぶ機械の間へと進み、それぞれの席に座った。"}
+        ]}"""
+        val target = """{"dataList":[
+            {"id":216,"model":"히스클리프","content":"……白毛是，和他有仇吗？"},
+            {"model":"로쟈","content":"本来就没多好的气氛似乎越来越糟了……"},
+            {"id":218,"model":"싱클레어","content":"可是……可是……可是……！"},
+            {"content":"我们朝着排成一列的机器走去，坐到了各自的座位上。"}
+        ]}"""
+
+        val records = TranslationRecordCollector().collect("StoryData/S1004B.json", source, target)
+        assertEquals(
+            listOf(
+                "……白毛是，和他有仇吗？",
+                "本来就没多好的气氛似乎越来越糟了……",
+                "可是……可是……可是……！",
+                "我们朝着排成一列的机器走去，坐到了各自的座位上。"
+            ),
+            records.map { it.translation }
+        )
+    }
+
+    /** 官方热更在文件别处新增带 ID 记录导致数组总长变化时，局部前后锚点一致的匿名句仍应配对，但区间不等长或说话人不一致时必须拒绝。 */
+    @Test
+    fun respectsAnchorSegmentLengthAndSpeakerModelGuards() {
+        val source = """{"dataList":[
+            {"id":1,"model":"A","content":"一"},
+            {"model":"로쟈","content":"中間A"},
+            {"id":2,"model":"B","content":"二"},
+            {"model":"이스마엘","content":"話者不一致"},
+            {"id":3,"model":"C","content":"三"},
+            {"content":"末尾1"},
+            {"content":"末尾2"},
+            {"id":4,"model":"D","content":"四"}
+        ]}"""
+        val target = """{"dataList":[
+            {"id":1,"model":"A","content":"第一"},
+            {"model":"로쟈","content":"中间A"},
+            {"id":2,"model":"B","content":"第二"},
+            {"model":"단테","content":"错配角色"},
+            {"id":3,"model":"C","content":"第三"},
+            {"content":"末尾仅一条"},
+            {"id":4,"model":"D","content":"第四"},
+            {"id":5,"model":"E","content":"热更新增项"}
+        ]}"""
+
+        val records = TranslationRecordCollector().collect("StoryData/Guard.json", source, target)
+        assertEquals(
+            listOf("第一", "中间A", "第二", "第三", "第四"),
+            records.map { it.translation }
+        )
+    }
+
     /** 没有稳定标识的对象或字符串数组一旦长度不同，生产收集器不能按下标猜译。 */
     @Test
     fun refusesPositionMatchingWhenAnonymousArrayLengthsDiffer() {
