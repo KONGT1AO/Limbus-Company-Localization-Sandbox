@@ -74,6 +74,15 @@ internal data class CompiledTranslationIndex(
  */
 internal class TranslationIndexCompiler {
     private val records = mutableListOf<TranslationIndexRecord>()
+    /** 记录非词典同形配对（`source == translation`）的去重投票来源，防止少数派异译劫持中日同形词。 */
+    private val identityVotes = linkedMapOf<String, MutableSet<IdentityVoteKey>>()
+
+    /** 去重标识单条同形词投票记录。 */
+    private data class IdentityVoteKey(
+        val path: String,
+        val id: String,
+        val field: String
+    )
 
     /** 保存一条由下载包配对记录派生的短术语及其来源优先级。 */
     private data class TermCandidate(
@@ -116,10 +125,18 @@ internal class TranslationIndexCompiler {
             !TranslationTextPolicy.isDisplayField(record.field) ||
             record.source.isBlank() ||
             record.translation.isBlank() ||
-            (record.source == record.translation && !isCanonicalTerm(record)) ||
             !TranslationTextPolicy.isUsableDisplayText(record.source) ||
-            !TranslationTextPolicy.isUsableDisplayText(record.translation)
+            !TranslationTextPolicy.isUsableDisplayText(record.translation) ||
+            TranslationTextPolicy.isUntranslatedHangulLeak(record.source, record.translation)
         ) {
+            return
+        }
+        if (record.source == record.translation && !isCanonicalTerm(record)) {
+            identityVotes.getOrPut(record.source) { linkedSetOf() } += IdentityVoteKey(
+                path = record.path,
+                id = record.id,
+                field = record.field
+            )
             return
         }
         // 不维护宿主自定义译名；有效译文原样来自用户已下载并校验的汉化包。
@@ -224,19 +241,33 @@ internal class TranslationIndexCompiler {
             }
         }
         bySource.toSortedMap().forEach { (source, occurrences) ->
+            // 纯数字或纯编号（如克罗默档案的 "00" -> "00-00-00"）仅保留精确上下文映射，
+            // 不进入全局无上下文映射表，避免误伤放映厅序章序号等界面数字。
+            if (TranslationTextPolicy.isNumericCodeOnlyText(source)) return@forEach
             val authoritative = occurrences.filter(::isCanonicalTerm)
             val candidates = authoritative.ifEmpty { occurrences }
-            val translations = candidates.groupingBy(TranslationIndexRecord::translation).eachCount()
+            val sameVotes = if (authoritative.isEmpty()) identityVotes[source].orEmpty() else emptySet()
+            val translations = candidates.groupingBy(TranslationIndexRecord::translation)
+                .eachCount()
+                .toMutableMap()
+            if (sameVotes.isNotEmpty()) {
+                translations[source] = (translations[source] ?: 0) + sameVotes.size
+            }
             val resolved = resolveTranslation(translations)
             if (resolved != null) {
-                unique[source] = resolved
-                if (translations.size > 1) dominantEntries += 1
+                if (resolved != source || authoritative.isNotEmpty()) {
+                    unique[source] = resolved
+                    if (translations.size > 1) dominantEntries += 1
+                }
             } else {
                 conflicts += 1
                 // 文本纯字符串索引无法区分同一个日文在多个资源中的上下文，但完全保留
                 // 原文会让玩家直接看到日文。冲突项单独进入低优先级全文回退，优先选择
                 // 出现次数最多的译名，再以词典/界面来源和确定性的译名排序打破平票。
-                selectFallbackTranslation(candidates)?.let { fallback[source] = it }
+                // 当同形保持原文票数占优时，不写入异译覆盖原文。
+                selectFallbackTranslation(candidates, source, sameVotes)
+                    ?.takeIf { it != source || authoritative.isNotEmpty() }
+                    ?.let { fallback[source] = it }
             }
         }
         val termCandidates = mutableListOf<TermCandidate>()
@@ -267,12 +298,22 @@ internal class TranslationIndexCompiler {
         termCandidates.groupBy(TermCandidate::source).toSortedMap().forEach { (source, candidates) ->
             val highestPriority = candidates.maxOf(TermCandidate::priority)
             val preferred = candidates.filter { candidate -> candidate.priority == highestPriority }
-            val translations = preferred.groupingBy(TermCandidate::translation).eachCount()
+            val translations = preferred.groupingBy(TermCandidate::translation)
+                .eachCount()
+                .toMutableMap()
+            if (highestPriority < CANONICAL_GLOSSARY_PRIORITY) {
+                val sameVoteCount = identityVotes[source]?.size ?: 0
+                if (sameVoteCount > 0) {
+                    translations[source] = (translations[source] ?: 0) + sameVoteCount
+                }
+            }
             resolveTranslation(translations)?.let { translation ->
                 if (highestPriority == CANONICAL_GLOSSARY_PRIORITY) {
                     // TMP 最终只提供字符串、没有资源 ID。发生同文异译时，以下载包的
                     // Buff/战斗关键词词典作为界面格式化后的唯一权威译名。
                     unique[source] = translation
+                } else if (translation == source) {
+                    return@let
                 }
                 // 先确定权威译名，再筛掉非幂等扩展词。不能先丢弃词典候选，否则同源的
                 // 低优先级译名会重新进入 trie；词典全文优先级也不能依赖术语是否安全。
@@ -301,6 +342,11 @@ internal class TranslationIndexCompiler {
                 record.keywordId ?: ""
             )
                 .forEach(::updateDigest)
+        }
+        identityVotes.toSortedMap().forEach { (source, votes) ->
+            if (source in bySource) {
+                updateDigest("identity:$source:${votes.size}")
+            }
         }
         return CompiledTranslationIndex(
             version = version,
@@ -343,13 +389,22 @@ internal class TranslationIndexCompiler {
      * @param occurrences 同一日文原文对应的全部结构化记录。
      * @return 可供中文优先显示的回退译名；没有候选时为空。
      */
-    private fun selectFallbackTranslation(occurrences: List<TranslationIndexRecord>): String? {
-        if (occurrences.isEmpty()) return null
+    private fun selectFallbackTranslation(
+        occurrences: List<TranslationIndexRecord>,
+        source: String,
+        sameVotes: Set<IdentityVoteKey> = emptySet()
+    ): String? {
+        if (occurrences.isEmpty() && sameVotes.isEmpty()) return null
         val scores = linkedMapOf<String, FallbackScore>()
         occurrences.forEach { record ->
             val score = scores.getOrPut(record.translation) { FallbackScore() }
             score.records += 1
             score.priority += fallbackSourcePriority(record)
+        }
+        sameVotes.forEach { vote ->
+            val score = scores.getOrPut(source) { FallbackScore() }
+            score.records += 1
+            score.priority += fallbackSourcePriority(vote.path, vote.field)
         }
         return scores.entries.sortedWith(
             compareByDescending<Map.Entry<String, FallbackScore>> { it.value.records }
@@ -359,9 +414,12 @@ internal class TranslationIndexCompiler {
     }
 
     /** 固定 UI/词典来源在平票时优先于剧情正文，但不改变记录票数本身。 */
-    private fun fallbackSourcePriority(record: TranslationIndexRecord): Int {
-        var priority = termSourcePriority(record.path)
-        if (TranslationTextPolicy.isTermSource(record.path, record.field)) priority += 1
+    private fun fallbackSourcePriority(record: TranslationIndexRecord): Int =
+        fallbackSourcePriority(record.path, record.field)
+
+    private fun fallbackSourcePriority(path: String, field: String): Int {
+        var priority = termSourcePriority(path)
+        if (TranslationTextPolicy.isTermSource(path, field)) priority += 1
         return priority
     }
 
@@ -964,7 +1022,7 @@ internal class TranslationIndexStore(private val root: Path) {
         /**
          * 索引布局或选择策略变化时递增，启动前可据此强制重建旧缓存。
          */
-        internal const val COMPILER_VERSION = "kr-prefix-preserve-v6"
+        internal const val COMPILER_VERSION = "homograph-hangul-guard-v7"
         private val INDEX_MAGIC = byteArrayOf('L'.code.toByte(), 'Z'.code.toByte(), 'T'.code.toByte(), 'I'.code.toByte(), '1'.code.toByte(), 0)
     }
 }

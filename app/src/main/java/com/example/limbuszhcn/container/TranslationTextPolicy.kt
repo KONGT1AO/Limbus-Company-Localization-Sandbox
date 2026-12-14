@@ -191,4 +191,58 @@ internal object TranslationTextPolicy {
             (character.code < 0x20 && character != '\n' && character != '\r' && character != '\t') ||
             character.code in 0x7F..0x9F
     }
+
+    /**
+     * 判断去标签后的文本是否为纯数字或纯数字编号（如 `"00"`、`"00-00-00"`、`"12:30"`）。
+     *
+     * 这类编号不得进入全局无上下文映射表，避免 `AbnormalityGuides` 的 `"00" -> "00-00-00"`
+     * 误伤放映厅序章序号等界面数字；其精确上下文条目仍可保留在 `contextEntries` 中。
+     */
+    fun isNumericCodeOnlyText(value: String): Boolean {
+        val visible = RICH_TEXT_TAG.replace(value, "").trim()
+        if (visible.isEmpty()) return false
+        var hasDigit = false
+        for (character in visible) {
+            when {
+                character in '0'..'9' -> hasDigit = true
+                character.isWhitespace() || character in NUMERIC_CODE_SEPARATORS -> Unit
+                else -> return false
+            }
+        }
+        return hasDigit
+    }
+
+    /**
+     * 判断译文是否属于“日文原文不含韩文，但汉化包漏翻残留韩文谚文”的脏数据。
+     *
+     * 仅拦截译文去标签后含韩文且无中文汉字（如 `"늑대"`、`"버프 이름"`）或韩文字符数
+     * 严格大于汉字数（如 `"[未使用] 여기까지..."`）的条目，从而 100% 保留包含
+     * `"하나协会"` 等专有名词的正常中文句。
+     */
+    fun isUntranslatedHangulLeak(source: String, translation: String): Boolean {
+        val visibleSource = RICH_TEXT_TAG.replace(source, "")
+        if (visibleSource.any(::isHangul)) return false
+        val visibleTranslation = RICH_TEXT_TAG.replace(translation, "")
+        var hangulCount = 0
+        var cjkCount = 0
+        for (character in visibleTranslation) {
+            when {
+                isHangul(character) -> hangulCount += 1
+                isCjkIdeograph(character) -> cjkCount += 1
+            }
+        }
+        return hangulCount > 0 && (cjkCount == 0 || hangulCount > cjkCount)
+    }
+
+    private fun isHangul(character: Char): Boolean =
+        character in '\uAC00'..'\uD7A3' ||
+            character in '\u1100'..'\u11FF' ||
+            character in '\u3130'..'\u318F'
+
+    private fun isCjkIdeograph(character: Char): Boolean =
+        character in '\u4E00'..'\u9FFF' || character in '\u3400'..'\u4DBF'
+
+    private val NUMERIC_CODE_SEPARATORS: Set<Char> = setOf(
+        '-', '_', '.', '/', ':', ',', '–', '—', '―'
+    )
 }

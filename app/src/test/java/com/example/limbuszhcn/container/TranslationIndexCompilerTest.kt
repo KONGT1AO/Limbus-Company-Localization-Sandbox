@@ -974,6 +974,113 @@ class TranslationIndexCompilerTest {
         )
     }
 
+    /** 纯数字或纯编号仅保留带 ID 的精确上下文映射，不得污染全局表误伤序章序号等 UI 数字。 */
+    @Test
+    fun keepsNumericCodeMappingsContextualWithoutPollutingGlobalTables() {
+        val compiler = TranslationIndexCompiler().apply {
+            TranslationRecordCollector().collect(
+                "jp/JP_AbnormalityGuides.json",
+                """{"dataList":[{"id":8029,"name":"クローマー","codeName":"00"}]}""",
+                """{"dataList":[{"id":8029,"name":"克罗默","codeName":"00-00-00"}]}"""
+            ).forEach(::add)
+            add(record("jp/JP_Unlock.json", "$[id=1]", "openConditionNumber", "12:30", "12-30"))
+            add(record("jp/JP_Unlock.json", "$[id=2]", "openConditionNumber", "九・五―十四", "9.5-14"))
+        }
+
+        val compiled = compiler.compile("2026121401", "archive")
+
+        assertEquals("00-00-00", compiled.contextEntries["id=8029\u001fcodeName\u001f00"])
+        assertFalse(compiled.uniqueEntries.containsKey("00"))
+        assertFalse(compiled.fallbackEntries.containsKey("00"))
+        assertFalse(compiled.termEntries.containsKey("00"))
+        assertFalse(compiled.uniqueEntries.containsKey("12:30"))
+        assertEquals("克罗默", compiled.uniqueEntries["クローマー"])
+        assertEquals("9.5-14", compiled.uniqueEntries["九・五―十四"])
+        assertTrue(TranslationTextPolicy.isNumericCodeOnlyText("00"))
+        assertTrue(TranslationTextPolicy.isNumericCodeOnlyText("<b>00-00</b>"))
+        assertFalse(TranslationTextPolicy.isNumericCodeOnlyText("??"))
+        assertFalse(TranslationTextPolicy.isNumericCodeOnlyText("O-01-45"))
+    }
+
+    /** 中日同形词的真实同形票数必须参与全局投票，防止少数派异译劫持全文或短术语。 */
+    @Test
+    fun countsIdentityVotesToPreventMinorityHijackingOfHomographs() {
+        val compiler = TranslationIndexCompiler().apply {
+            repeat(11) { index ->
+                add(record("jp/StoryData/JP_S00$index.json", "$[id=$index]", "teller", "狼", "狼"))
+            }
+            add(record("jp/StoryData/JP_S001A.json", "$[id=-1]", "teller", "狼", "狮"))
+
+            repeat(5) { index ->
+                add(record("jp/JP_UI_$index.json", "$[id=$index]", "content", "防御", "防御"))
+            }
+            add(record("jp/JP_UI_Other.json", "$[id=99]", "content", "防御", "抵御"))
+
+            // 3 票同形 vs 2 票异译：冲突回退也应保持原文，不得写入异译覆盖。
+            repeat(3) { index ->
+                add(record("jp/JP_Story_$index.json", "$[id=$index]", "content", "怨恨", "怨恨"))
+            }
+            repeat(2) { index ->
+                add(record("jp/JP_Battle_$index.json", "$[id=$index]", "content", "怨恨", "仇怨"))
+            }
+
+            // 3 票真正异译 vs 1 票同形：严格多数派仍正常生效。
+            repeat(3) { index ->
+                add(record("jp/JP_Main_$index.json", "$[id=$index]", "content", "囚人", "罪人"))
+            }
+            add(record("jp/JP_Misc.json", "$[id=1]", "content", "囚人", "囚人"))
+        }
+
+        val compiled = compiler.compile("2026121401", "archive")
+
+        assertFalse(compiled.uniqueEntries.containsKey("狼"))
+        assertFalse(compiled.fallbackEntries.containsKey("狼"))
+        assertFalse(compiled.termEntries.containsKey("狼"))
+        assertFalse(compiled.uniqueEntries.containsKey("防御"))
+        assertFalse(compiled.fallbackEntries.containsKey("防御"))
+        assertFalse(compiled.termEntries.containsKey("防御"))
+        assertFalse(compiled.uniqueEntries.containsKey("怨恨"))
+        assertFalse(compiled.fallbackEntries.containsKey("怨恨"))
+        assertEquals("罪人", compiled.uniqueEntries["囚人"])
+    }
+
+    /** 精准拦截日文原文对应到未翻韩文残留的脏译文，同时 100% 保留含 하나协会 等正常中文句。 */
+    @Test
+    fun rejectsUntranslatedHangulLeaksWhilePreservingValidChineseWithProperNouns() {
+        val compiler = TranslationIndexCompiler().apply {
+            add(record("jp/StoryData/JP_S001A.json", "$[id=-1]", "teller", "狼", "늑대"))
+            add(record("jp/JP_BattleUI.json", "$[id=1]", "content", "バフ名", "버프 이름"))
+            add(record(
+                "jp/JP_Rpg.json",
+                "$[id=2]",
+                "text",
+                "未使用テキスト",
+                "[未使用] 여기까지 기어온 벌레들이 있군."
+            ))
+            add(record("jp/StoryData/JP_S737B.json", "$[id=1]", "title", "ハナ協会", "하나协会"))
+            add(record("jp/StoryData/JP_S706B.json", "$[id=2]", "content", "ハナ協会……", "하나协会……"))
+            add(record(
+                "jp/JP_FileDownloadDesc.json",
+                "$[id=3]",
+                "desc",
+                "ハナ協会のフィクサー",
+                "以总辖都市中所有收尾人的하나协会为主轴。"
+            ))
+            add(record("jp/JP_Debug.json", "$[id=4]", "content", "표시용", "标记用"))
+        }
+
+        val compiled = compiler.compile("2026121401", "archive")
+
+        assertFalse(compiled.uniqueEntries.containsKey("狼"))
+        assertFalse(compiled.contextEntries.containsKey("id=-1\u001fteller\u001f狼"))
+        assertFalse(compiled.uniqueEntries.containsKey("バフ名"))
+        assertFalse(compiled.uniqueEntries.containsKey("未使用テキスト"))
+        assertEquals("하나协会", compiled.uniqueEntries["ハナ協会"])
+        assertEquals("하나协会……", compiled.uniqueEntries["ハナ協会……"])
+        assertEquals("以总辖都市中所有收尾人的하나协会为主轴。", compiled.uniqueEntries["ハナ協会のフィクサー"])
+        assertEquals("标记用", compiled.uniqueEntries["표시용"])
+    }
+
     /** 未达到日文源覆盖率门槛时，不能发布残缺索引替换旧版本。 */
     @Test
     fun requiresNinetyPercentOfJapaneseSourcesBeforeActivation() {
