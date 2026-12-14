@@ -356,4 +356,94 @@ class GeminiLangPackImporterTest {
 
         importer.importFromArchiveFile(patchZip)
     }
+
+    @Test
+    fun `preserves lowercase kr_ prefix in kr_settings-ui-donttranslate and pairs with JP_kr_ file`() {
+        val root = tempFolder.newFolder("workspace_kr_settings").toPath()
+        val cacheRoot = root.resolve("translation-cache")
+        val localizeRoot = root.resolve("container-localize")
+
+        val jpFile = localizeRoot.resolve("jp/JP_kr_settings-ui-donttranslate.json")
+        Files.createDirectories(jpFile.parent)
+        Files.write(
+            jpFile,
+            """{"dataList":[{"id":"mainui_settings_ego_fast_forward_speed","content":"E.G.O早送り時の再生速度"}]}"""
+                .toByteArray(Charsets.UTF_8)
+        )
+
+        val zipFile = root.resolve("MEOWPHISTO_zh-CN_PE_v2026121402.zip").toFile()
+        ZipOutputStream(FileOutputStream(zipFile)).use { zos ->
+            zos.putNextEntry(ZipEntry("MEOWPHISTO_zh-CN/Info/version.json"))
+            zos.write("""{"version": 2026121402}""".toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("MEOWPHISTO_zh-CN/kr_settings-ui-donttranslate.json"))
+            zos.write(
+                """{"dataList":[{"id":"mainui_settings_ego_fast_forward_speed","content":"E.G.O快速播放倍速"}]}"""
+                    .toByteArray(Charsets.UTF_8)
+            )
+            zos.closeEntry()
+        }
+
+        val importer = GeminiLangPackImporter(cacheRoot)
+        val result = importer.importFromArchiveFile(zipFile)
+        assertTrue(
+            result.extraction.outputDirectory
+                .resolve("files/en/EN_kr_settings-ui-donttranslate.json")
+                .isRegularFile()
+        )
+        assertEquals(
+            "en/EN_kr_settings-ui-donttranslate.json",
+            result.extraction.manifest.entries.single().targetPath
+        )
+
+        val storage = ContainerWorkspaceStorage(localizeRoot)
+        val installer = ContainerPatchInstaller(cacheRoot, storage)
+        val summary = installer.activateRedirect(result.extraction.outputDirectory, result.extraction.manifest)
+        assertTrue(summary.indexActivated)
+        assertEquals(1, summary.availableSourceFiles)
+        assertEquals(1, summary.sourceRecordCount)
+    }
+
+    @Test
+    fun `recovers legacy cached EN_settings-ui-donttranslate without kr_ prefix via JP_kr_ fallback`() {
+        val root = tempFolder.newFolder("workspace_kr_legacy_fallback").toPath()
+        val cacheRoot = root.resolve("translation-cache")
+        val localizeRoot = root.resolve("container-localize")
+
+        val jpFile = localizeRoot.resolve("jp/JP_kr_settings-ui-donttranslate.json")
+        Files.createDirectories(jpFile.parent)
+        Files.write(
+            jpFile,
+            """{"dataList":[{"id":"mainui_settings_ego_fast_forward_speed","content":"E.G.O早送り時の再生速度"}]}"""
+                .toByteArray(Charsets.UTF_8)
+        )
+
+        // 模拟旧版导入器把 kr_settings-ui-donttranslate.json 误存为 EN_settings-ui-donttranslate.json 的缓存包
+        val legacyZip = root.resolve("Legacy_v2026121001.zip").toFile()
+        ZipOutputStream(FileOutputStream(legacyZip)).use { zos ->
+            zos.putNextEntry(ZipEntry("Info/version.json"))
+            zos.write("""{"version": 2026121001}""".toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+            zos.putNextEntry(ZipEntry("settings-ui-donttranslate.json"))
+            zos.write(
+                """{"dataList":[{"id":"mainui_settings_ego_fast_forward_speed","content":"E.G.O快速播放倍速"}]}"""
+                    .toByteArray(Charsets.UTF_8)
+            )
+            zos.closeEntry()
+        }
+
+        val importer = GeminiLangPackImporter(cacheRoot)
+        val result = importer.importFromArchiveFile(legacyZip)
+        assertEquals(
+            "en/EN_settings-ui-donttranslate.json",
+            result.extraction.manifest.entries.single().targetPath
+        )
+
+        val storage = ContainerWorkspaceStorage(localizeRoot)
+        val installer = ContainerPatchInstaller(cacheRoot, storage)
+        val summary = installer.activateRedirect(result.extraction.outputDirectory, result.extraction.manifest)
+        assertTrue(summary.indexActivated)
+        assertEquals(1, summary.availableSourceFiles)
+        assertEquals(1, summary.sourceRecordCount)
+    }
 }

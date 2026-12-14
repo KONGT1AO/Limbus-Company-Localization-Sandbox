@@ -389,8 +389,36 @@ class ContainerPatchInstaller(
         caseInsensitiveLookup: Map<String, String>
     ): String {
         val exact = japaneseSourceFor(resolvedTarget)
-        if (storage.exists(exact)) return exact
-        return caseInsensitiveLookup[exact.replace('\\', '/').lowercase(java.util.Locale.ROOT)] ?: exact
+        findExistingJapaneseSource(exact, caseInsensitiveLookup)?.let { return it }
+
+        val slash = exact.lastIndexOf('/')
+        val dir = if (slash >= 0) exact.substring(0, slash + 1) else ""
+        val jpFileName = if (slash >= 0) exact.substring(slash + 1) else exact
+        val baseName = jpFileName.removePrefix("JP_")
+
+        // 兜底 1：兼容旧版导入器误剥小写 `kr_` 后生成的 `EN_settings-ui-donttranslate.json`，
+        // 自动匹配官方真实日文文件 `JP_kr_settings-ui-donttranslate.json`。
+        if (!baseName.startsWith("kr_", ignoreCase = true)) {
+            val withKrPrefix = "${dir}JP_kr_$baseName"
+            findExistingJapaneseSource(withKrPrefix, caseInsensitiveLookup)?.let { return it }
+        }
+
+        // 兜底 2：若民间包使用小写语言前缀（如 `en_skills.json`），最后再尝试剥离小写前缀。
+        val strippedLower = LOWERCASE_LANGUAGE_PREFIX_REGEX.replace(baseName, "")
+        if (strippedLower != baseName) {
+            val withoutLowerPrefix = "${dir}JP_$strippedLower"
+            findExistingJapaneseSource(withoutLowerPrefix, caseInsensitiveLookup)?.let { return it }
+        }
+
+        return exact
+    }
+
+    private fun findExistingJapaneseSource(
+        candidate: String,
+        caseInsensitiveLookup: Map<String, String>
+    ): String? {
+        if (storage.exists(candidate)) return candidate
+        return caseInsensitiveLookup[candidate.replace('\\', '/').lowercase(java.util.Locale.ROOT)]
     }
 
     private fun activeRedirectFile(): Path =
@@ -691,6 +719,7 @@ class ContainerPatchInstaller(
         private const val TAG = "LimbusZhCN"
         private const val UPSTREAM_LANG_PREFIX = "LimbusCompany_Data/Lang/LLC_zh-CN/"
         private val LANGUAGE_PREFIX_REGEX = Regex("^(EN|KR|JP)_")
+        private val LOWERCASE_LANGUAGE_PREFIX_REGEX = Regex("^(en|kr|jp)_")
     }
 
 }

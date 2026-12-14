@@ -1136,6 +1136,7 @@ class GeminiLangPackImporter(
         private const val MAX_FONT_FILE_BYTES = 64L * 1024L * 1024L
         private const val MAX_ARCHIVE_BYTES = 256L * 1024L * 1024L
         private const val MAX_TOTAL_UNCOMPRESSED_BYTES = 256L * 1024L * 1024L
-        private val LANG_FILE_PREFIX_REGEX = Regex("^(EN|JP|KR)_", RegexOption.IGNORE_CASE)
+        // 仅剥离官方全大写语言前缀，避免误剥 `kr_settings-ui-donttranslate.json` 中的小写 `kr_`。
+        private val LANG_FILE_PREFIX_REGEX = Regex("^(EN|JP|KR)_")
     }
 }
