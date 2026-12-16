@@ -200,6 +200,7 @@ internal class DebugLogExporter(private val context: Context) {
             appendLine("translationVersion=${activeTranslation?.version ?: "none"}")
             appendLine("translationSourceFiles=${activeTranslation?.availableSourceFiles ?: 0}/${activeTranslation?.candidateSourceFiles ?: 0}")
             appendLine("translationSourceRecords=${activeTranslation?.sourceRecordCount ?: 0}")
+            appendLine("forceOpenGlEs=${com.example.limbuszhcn.container.GraphicsCompatPolicy.isForceOpenGlEsEnabled(context)}")
             appendLine("microgSource=${microgStatus.source}")
             appendLine("microgApks=${microgStatus.availableApkCount}/${microgStatus.configuredApkCount}")
             appendLine("microgMigrationCompleted=${microgStatus.migrationCompleted}")

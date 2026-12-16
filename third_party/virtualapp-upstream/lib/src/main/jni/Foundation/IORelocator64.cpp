@@ -4633,7 +4633,45 @@ HOOK_DEF(int, execve, const char *pathname, char *argv[], char *const envp[]) {
     return ret;
 }
 
+static bool is_limbus_force_gles_flag_enabled() {
+    static const char *kFlagPaths[] = {
+            "/data/user/0/io.limbuspe.box/no_backup/limbus_force_gles",
+            "/data/data/io.limbuspe.box/no_backup/limbus_force_gles",
+    };
+    for (const char *path : kFlagPaths) {
+        if (syscall(__NR_faccessat, AT_FDCWD, path, F_OK, 0) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool should_block_unity_vulkan_dlopen(const char *filename, void *caller_addr) {
+    if (filename == nullptr || strstr(filename, "libvulkan") == nullptr) {
+        return false;
+    }
+    if (!is_limbus_container_process() || !is_limbus_force_gles_flag_enabled()) {
+        return false;
+    }
+    if (caller_addr == nullptr) {
+        return false;
+    }
+    Dl_info info{};
+    if (dladdr(caller_addr, &info) == 0 || info.dli_fname == nullptr) {
+        return false;
+    }
+    if (strstr(info.dli_fname, "libunity.so") == nullptr) {
+        return false;
+    }
+    ALOGI("Limbus graphics compat: blocking Unity dlopen(%s) from %s to force OpenGL ES 3",
+          filename, info.dli_fname);
+    return true;
+}
+
 HOOK_DEF(void *, dlopen_CI, const char *filename, int flag) {
+    if (should_block_unity_vulkan_dlopen(filename, __builtin_return_address(0))) {
+        return nullptr;
+    }
     char temp[PATH_MAX];
     const char *redirect_path = relocate_path(filename, temp, sizeof(temp));
     void *ret = orig_dlopen_CI(redirect_path, flag);
@@ -4642,6 +4680,9 @@ HOOK_DEF(void *, dlopen_CI, const char *filename, int flag) {
 }
 
 HOOK_DEF(void*, do_dlopen_CIV, const char *filename, int flag, const void *extinfo) {
+    if (should_block_unity_vulkan_dlopen(filename, __builtin_return_address(0))) {
+        return nullptr;
+    }
     char temp[PATH_MAX];
     const char *redirect_path = relocate_path(filename, temp, sizeof(temp));
     void *ret = orig_do_dlopen_CIV(redirect_path, flag, extinfo);
@@ -4651,6 +4692,9 @@ HOOK_DEF(void*, do_dlopen_CIV, const char *filename, int flag, const void *extin
 
 HOOK_DEF(void*, do_dlopen_CIVV, const char *name, int flags, const void *extinfo,
          void *caller_addr) {
+    if (should_block_unity_vulkan_dlopen(name, caller_addr)) {
+        return nullptr;
+    }
     char temp[PATH_MAX];
     const char *redirect_path = relocate_path(name, temp, sizeof(temp));
     void *ret = orig_do_dlopen_CIVV(redirect_path, flags, extinfo, caller_addr);

@@ -1,5 +1,7 @@
 #include "LimbusTranslationRuntime.h"
 #include "LimbusTextLayoutPolicy.h"
+#include "LimbusStoryRuby.h"
+#include "LimbusStorySubtitle.h"
 #include "LimbusTranslationProvenance.h"
 #include "../Substrate/SubstrateHook.h"
 
@@ -44,6 +46,9 @@ pthread_mutex_t g_skill_title_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t g_tmp_typewriter_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 char g_active_pointer[PATH_MAX] = {};
 std::unordered_map<std::string, std::string> g_index;
+// Only translated ruby lines can authorize hiding a partial tag while typing.
+std::vector<std::string> g_story_ruby_lines;
+limbus_subtitle::Index g_subtitle_index;
 // Story text can gain ruby/furigana markup after the resource lookup. This
 // index drops TMP control tags while preserving visible characters, so the
 // formatted runtime string can still resolve to the package translation.
@@ -256,6 +261,10 @@ struct TmpTypewriterTraceEntry {
     uintptr_t instance_weak_handle = 0;
     std::string last_text;
     bool typewriter_active = false;
+    // This controller submits the translated line, clears TMP, then emits prefixes.
+    // Keep only the text across that clear, never the prefill's glow material.
+    std::string ending_line;
+    bool ending_cleared = false;
 };
 std::unordered_map<void *, TmpTypewriterTraceEntry> g_tmp_typewriter_cache;
 std::atomic<uint64_t> g_typewriter_ellipsis_skips{0};
@@ -557,6 +566,28 @@ il2cpp_obj_method0_fn g_original_json_data_list_get_random_text = nullptr;
 const void *g_text_data_set_get_battle_hint_info = nullptr;
 const void *g_text_data_set_get_normal_hint_info = nullptr;
 const void *g_text_data_set_get_ab_hint_info = nullptr;
+const void *g_text_data_set_get_introduce_character_info = nullptr;
+il2cpp_obj_method0_fn g_original_text_data_set_get_introduce_character = nullptr;
+void *g_introduce_character_list_instance = nullptr;
+std::unordered_set<void *> g_translated_introduce_collections;
+il2cpp_void_method0_fn g_original_introduce_desc_start_print0 = nullptr;
+il2cpp_void_method1_fn g_original_introduce_desc_start_print1 = nullptr;
+il2cpp_void_method0_fn g_original_introduce_effects_play_desc0 = nullptr;
+il2cpp_void_method1_fn g_original_introduce_effects_play_desc1 = nullptr;
+il2cpp_void_method0_fn g_original_introduce_effects_play_intro0 = nullptr;
+il2cpp_void_method1_fn g_original_introduce_effects_play_intro1 = nullptr;
+void *g_custom_ruby_tmp_ugui_class = nullptr;
+void *g_ruby_tmp_ugui_class = nullptr;
+void *g_ruby_tmp_3d_class = nullptr;
+tmp_set_text_fn g_original_custom_ruby_set_unedited = nullptr;
+tmp_set_text_fn g_original_ruby_ugui_set_unedited = nullptr;
+tmp_set_text_fn g_original_ruby_3d_set_unedited = nullptr;
+const void *g_custom_ruby_set_unedited_info = nullptr;
+const void *g_ruby_ugui_set_unedited_info = nullptr;
+const void *g_ruby_3d_set_unedited_info = nullptr;
+thread_local void *g_active_ruby_translated_instance = nullptr;
+std::atomic<uint64_t> g_ruby_unedited_translations{0};
+std::atomic<uint64_t> g_ruby_fallback_redirections{0};
 std::unordered_set<std::string> g_logged_battle_hint_syncs;
 class_get_name_global_fn g_class_get_name = nullptr;
 class_get_methods_global_fn g_class_get_methods = nullptr;
@@ -603,11 +634,14 @@ public:
         }
     }
 
+    // System.String has no UnityEngine.Object native pointer.
+    bool held() const {
+        return object_ != nullptr && handle_ != 0 && g_gchandle_get_target != nullptr &&
+                g_gchandle_get_target(handle_) == object_;
+    }
+
     bool alive() const {
-        return object_ != nullptr && handle_ != 0 &&
-                g_gchandle_get_target != nullptr &&
-                g_gchandle_get_target(handle_) == object_ &&
-                is_unity_object_alive(object_);
+        return held() && is_unity_object_alive(object_);
     }
 
 private:
@@ -787,7 +821,35 @@ bool is_tmp_typewriter_continuation(void *instance, const std::string &text) {
     return continuation;
 }
 
-bool update_tmp_typewriter_progression(void *instance, const std::string &text) {
+bool is_chapter10_ending_text(const std::string &name, const std::string &parent) {
+    return name == "EndingText_a1c10p1_Last(Clone)" && parent == "LastVoiceAmbience";
+}
+
+bool matches_ending_prefix(void *instance, const std::string &source) {
+    bool match = false;
+    pthread_mutex_lock(&g_tmp_typewriter_cache_lock);
+    auto it = g_tmp_typewriter_cache.find(instance);
+    if (it != g_tmp_typewriter_cache.end() && !it->second.ending_line.empty() &&
+        resolve_live_object(it->second.instance_weak_handle, instance) != nullptr) {
+        auto &entry = it->second;
+        if (source.empty()) {
+            entry.ending_cleared = true;
+        } else {
+            match = entry.ending_cleared && source.size() <= entry.ending_line.size() &&
+                    entry.ending_line.compare(0, source.size(), source) == 0;
+            if ((!match && source != entry.ending_line) ||
+                (match && source.size() == entry.ending_line.size())) {
+                entry.ending_line.clear();
+                entry.ending_cleared = false;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_tmp_typewriter_cache_lock);
+    return match;
+}
+
+bool update_tmp_typewriter_progression(void *instance, const std::string &text,
+                                       bool ending_control, bool ending_prefill) {
     if (instance == nullptr) return false;
     bool active = false;
     pthread_mutex_lock(&g_tmp_typewriter_cache_lock);
@@ -816,7 +878,14 @@ bool update_tmp_typewriter_progression(void *instance, const std::string &text) 
         TmpTypewriterTraceEntry entry;
         entry.instance_weak_handle = create_weak_object_handle(instance);
         entry.last_text = text;
-        g_tmp_typewriter_cache.emplace(instance, std::move(entry));
+        found = g_tmp_typewriter_cache.emplace(instance, std::move(entry)).first;
+    }
+    if (ending_prefill) {
+        found->second.ending_line = text;
+        found->second.ending_cleared = false;
+    } else if (!ending_control && !found->second.ending_line.empty()) {
+        found->second.ending_line.clear();
+        found->second.ending_cleared = false;
     }
     prune_weak_instance_cache_locked(g_tmp_typewriter_cache);
     pthread_mutex_unlock(&g_tmp_typewriter_cache_lock);
@@ -3697,7 +3766,7 @@ bool is_display_string_field(const char *name) {
     static const char *const fields[] = {
             "content", "dialog", "dlg", "teller", "name", "nameWithTitle",
             "desc", "description", "title", "summary", "flavor", "place",
-            "shortName", "abName", "simpleDesc", "successDesc", "failureDesc",
+            "shortName", "subName", "abName", "simpleDesc", "successDesc", "failureDesc",
             "message", "messageDesc", "result", "text", "subText", "mainText",
             "rawDesc", "acquisitionMethod", "skinItemTitle", "skinItemDesc",
             "oneLineTitle", "nickName", "longName", "specialName",
@@ -4671,9 +4740,8 @@ bool text_requires_chinese_primary_font(void *font, const std::string &text) {
     return false;
 }
 
-size_t preload_cjk_glyphs(void *font, const std::string &text) {
-    if (font == nullptr || (g_tmp_font_has_character_info == nullptr &&
-                            g_tmp_font_try_add_characters_info == nullptr)) return 0;
+bool try_add_font_characters(void *font, const std::string &text) {
+    if (font == nullptr) return false;
     if (g_tmp_font_try_add_characters_info != nullptr && g_runtime_invoke != nullptr &&
         g_object_unbox != nullptr) {
         void *managed_text = new_managed_string(text);
@@ -4683,16 +4751,24 @@ size_t preload_cjk_glyphs(void *font, const std::string &text) {
             void *exception = nullptr;
             void *boxed = g_runtime_invoke(
                     g_tmp_font_try_add_characters_info, font, args, &exception);
-            if (exception == nullptr && boxed != nullptr) {
+            void *result = exception == nullptr && boxed != nullptr ? g_object_unbox(boxed) : nullptr;
+            if (result != nullptr) {
                 uint8_t added = 0;
-                memcpy(&added, g_object_unbox(boxed), sizeof(added));
+                memcpy(&added, result, sizeof(added));
                 if (added != 0) {
                     apply_chinese_font_materials_for(font);
-                    return 0;
+                    return true;
                 }
             }
         }
     }
+    return false;
+}
+
+size_t preload_cjk_glyphs(void *font, const std::string &text) {
+    if (font == nullptr || (g_tmp_font_has_character_info == nullptr &&
+                            g_tmp_font_try_add_characters_info == nullptr)) return 0;
+    if (try_add_font_characters(font, text)) return 0;
     std::u16string utf16;
     if (!utf8_to_utf16(text, &utf16)) return 0;
     size_t checked = 0;
@@ -5698,6 +5774,159 @@ void translate_battle_hint_collection(
     }
 }
 
+/** 递归遍历罪人自我介绍集合（List / Dictionary / JsonDataList），原地将 TextData_IntroduceCharacter 译为中文。 */
+void translate_introduce_character_collection_impl(
+        void *node, int depth, std::unordered_set<void *> *visited, int *items_out) {
+    if (node == nullptr || depth > 2 || visited == nullptr || !visited->insert(node).second) {
+        return;
+    }
+    if (g_object_get_class == nullptr) return;
+    void *klass = g_object_get_class(node);
+    const char *klass_name =
+            (klass != nullptr && g_class_get_name != nullptr) ? g_class_get_name(klass) : nullptr;
+    if (klass_name != nullptr &&
+        (strncmp(klass_name, "TextData_IntroduceCharacter", 27) == 0 ||
+         strcmp(klass_name, "TextData_Character") == 0)) {
+        if (items_out != nullptr) (*items_out)++;
+        translate_object_graph(node);
+        return;
+    }
+    if (klass_name != nullptr &&
+        (strncmp(klass_name, "Dictionary`", 11) == 0 ||
+         strstr(klass_name, "Dictionary") != nullptr)) {
+        const void *get_values = find_inherited_runtime_method(node, "get_Values", 0);
+        if (get_values != nullptr && g_runtime_invoke != nullptr) {
+            void *exception = nullptr;
+            void *values = g_runtime_invoke(get_values, node, nullptr, &exception);
+            if (exception == nullptr && values != nullptr) {
+                const void *get_enum = find_inherited_runtime_method(values, "GetEnumerator", 0);
+                if (get_enum != nullptr) {
+                    void *enumerator = g_runtime_invoke(get_enum, values, nullptr, &exception);
+                    if (exception == nullptr && enumerator != nullptr) {
+                        ManagedObjectPin enum_pin(enumerator);
+                        const void *move_next =
+                                find_inherited_runtime_method(enumerator, "MoveNext", 0);
+                        const void *get_current =
+                                find_inherited_runtime_method(enumerator, "get_Current", 0);
+                        void *enum_klass = g_object_get_class(enumerator);
+                        const bool is_valuetype_enum =
+                                enum_klass != nullptr && g_class_is_valuetype != nullptr &&
+                                g_class_is_valuetype(enum_klass);
+                        void *enum_receiver = is_valuetype_enum
+                                ? (g_object_unbox == nullptr ? nullptr : g_object_unbox(enumerator))
+                                : enumerator;
+                        if (enum_pin.alive() && enum_receiver != nullptr &&
+                            move_next != nullptr && get_current != nullptr &&
+                            g_object_unbox != nullptr) {
+                            for (int guard = 0; guard < 128; ++guard) {
+                                exception = nullptr;
+                                void *boxed_ok = g_runtime_invoke(
+                                        move_next, enum_receiver, nullptr, &exception);
+                                uint8_t *ok = exception == nullptr && boxed_ok != nullptr ?
+                                        static_cast<uint8_t *>(g_object_unbox(boxed_ok)) : nullptr;
+                                if (ok == nullptr || *ok == 0) break;
+                                exception = nullptr;
+                                void *item = g_runtime_invoke(
+                                        get_current, enum_receiver, nullptr, &exception);
+                                if (exception == nullptr && item != nullptr) {
+                                    if (items_out != nullptr) (*items_out)++;
+                                    translate_object_graph(item);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bool integer_indexed_sequence = find_inherited_runtime_method(node, "get_Length", 0) != nullptr;
+    if (!integer_indexed_sequence && g_method_get_param_count != nullptr &&
+        g_method_get_param != nullptr && g_type_get_name != nullptr && g_il2cpp_free != nullptr) {
+        const void *get_item = find_inherited_runtime_method(node, "get_Item", 1);
+        if (get_item != nullptr && g_method_get_param_count(get_item) == 1) {
+            char *param0 = g_type_get_name(g_method_get_param(get_item, 0));
+            integer_indexed_sequence = param0 != nullptr && strcmp(param0, "System.Int32") == 0;
+            if (param0 != nullptr) g_il2cpp_free(param0);
+        }
+    }
+    int32_t count = 0;
+    if (integer_indexed_sequence && read_collection_count(node, &count) &&
+        count > 0 && count <= 256) {
+        for (int32_t i = 0; i < count; ++i) {
+            void *item = read_collection_item(node, i);
+            if (item == nullptr) continue;
+            if (items_out != nullptr) (*items_out)++;
+            translate_object_graph(item);
+        }
+        return;
+    }
+    const void *get_data_list = find_inherited_runtime_method(node, "get_DataList", 0);
+    if (get_data_list != nullptr && g_runtime_invoke != nullptr) {
+        void *exception = nullptr;
+        void *data_list = g_runtime_invoke(get_data_list, node, nullptr, &exception);
+        if (exception == nullptr && data_list != nullptr) {
+            translate_introduce_character_collection_impl(
+                    data_list, depth + 1, visited, items_out);
+        }
+    }
+    if (g_class_get_parent == nullptr || g_class_get_fields == nullptr ||
+        g_field_get_name == nullptr || g_field_get_type == nullptr ||
+        g_field_get_value == nullptr || g_type_get_name == nullptr ||
+        g_il2cpp_free == nullptr) {
+        return;
+    }
+    for (void *cur = klass; cur != nullptr; cur = g_class_get_parent(cur)) {
+        const char *cur_name = g_class_get_name == nullptr ? nullptr : g_class_get_name(cur);
+        if (cur_name != nullptr && strcmp(cur_name, "Object") == 0) break;
+        void *iterator = nullptr;
+        const void *field = nullptr;
+        while ((field = g_class_get_fields(cur, &iterator)) != nullptr) {
+            if (g_field_get_flags != nullptr &&
+                (g_field_get_flags(field) & 0x0010) != 0) {
+                continue;
+            }
+            if (g_class_from_type != nullptr && g_class_is_valuetype != nullptr) {
+                const void *ftype = g_field_get_type(field);
+                void *fklass = ftype == nullptr ? nullptr : g_class_from_type(ftype);
+                if (fklass != nullptr && g_class_is_valuetype(fklass)) continue;
+            }
+            char *type_name = g_type_get_name(g_field_get_type(field));
+            const bool is_string = type_name != nullptr && strcmp(type_name, "System.String") == 0;
+            if (type_name != nullptr) g_il2cpp_free(type_name);
+            if (is_string) continue;
+            void *child = nullptr;
+            g_field_get_value(node, field, &child);
+            if (child == nullptr) continue;
+            translate_introduce_character_collection_impl(
+                    child, depth + 1, visited, items_out);
+        }
+    }
+}
+
+void translate_introduce_character_collection(void *list_obj, const char *trigger) {
+    if (list_obj == nullptr) return;
+    pthread_mutex_lock(&g_battle_hint_sync_lock);
+    bool already_synced = g_translated_introduce_collections.find(list_obj) !=
+            g_translated_introduce_collections.end();
+    pthread_mutex_unlock(&g_battle_hint_sync_lock);
+    if (already_synced) return;
+
+    std::unordered_set<void *> visited;
+    int items = 0;
+    translate_introduce_character_collection_impl(list_obj, 0, &visited, &items);
+    if (items > 0) {
+        pthread_mutex_lock(&g_battle_hint_sync_lock);
+        if (g_translated_introduce_collections.size() >= 64) {
+            g_translated_introduce_collections.clear();
+        }
+        g_translated_introduce_collections.insert(list_obj);
+        pthread_mutex_unlock(&g_battle_hint_sync_lock);
+        LT_LOGI("IntroduceCharacter collection synced trigger=%s obj=%p items=%d",
+                trigger == nullptr ? "-" : trigger, list_obj, items);
+    }
+}
+
 void *find_text_data_set_in_manager_instance(void *mgr) {
     if (mgr == nullptr || g_object_get_class == nullptr || g_text_data_set_class == nullptr ||
         g_class_get_parent == nullptr || g_class_get_fields == nullptr ||
@@ -5800,6 +6029,8 @@ void sync_text_data_set_battle_hints(void *text_data_set, const char *trigger) {
                 "_normalBattleResultHint", "normalBattleResultHint", "NormalBattleResultHint"};
         static const char *const kAbHintFields[] = {
                 "_abBattleResultHint", "abBattleResultHint", "AbBattleResultHint"};
+        static const char *const kIntroduceFields[] = {
+                "_introduceCharacter", "introduceCharacter", "IntroduceCharacter"};
         auto resolve_list = [&](const char *const *names, size_t n,
                                 il2cpp_obj_method0_fn orig_getter, const void *getter_info) -> void * {
             void *list_obj = nullptr;
@@ -5826,11 +6057,15 @@ void sync_text_data_set_battle_hints(void *text_data_set, const char *trigger) {
         void *ab_hint = resolve_list(
                 kAbHintFields, 3, g_original_text_data_set_get_ab_battle_hint,
                 g_text_data_set_get_ab_hint_info);
+        void *introduce_list = resolve_list(
+                kIntroduceFields, 3, g_original_text_data_set_get_introduce_character,
+                g_text_data_set_get_introduce_character_info);
 
         pthread_mutex_lock(&g_battle_hint_sync_lock);
         if (battle_hint != nullptr) g_battle_hint_list_instance = battle_hint;
         if (normal_hint != nullptr) g_normal_battle_hint_list_instance = normal_hint;
         if (ab_hint != nullptr) g_ab_battle_hint_list_instance = ab_hint;
+        if (introduce_list != nullptr) g_introduce_character_list_instance = introduce_list;
         pthread_mutex_unlock(&g_battle_hint_sync_lock);
 
         if (battle_hint != nullptr) {
@@ -5842,6 +6077,9 @@ void sync_text_data_set_battle_hints(void *text_data_set, const char *trigger) {
         if (ab_hint != nullptr) {
             translate_battle_hint_collection(ab_hint, "BattleHint_AbnorBattle", trigger);
         }
+        if (introduce_list != nullptr) {
+            translate_introduce_character_collection(introduce_list, trigger);
+        }
         return;
     }
 
@@ -5849,6 +6087,7 @@ void sync_text_data_set_battle_hints(void *text_data_set, const char *trigger) {
     void *cached_battle = g_battle_hint_list_instance;
     void *cached_normal = g_normal_battle_hint_list_instance;
     void *cached_ab = g_ab_battle_hint_list_instance;
+    void *cached_introduce = g_introduce_character_list_instance;
     pthread_mutex_unlock(&g_battle_hint_sync_lock);
     if (cached_battle != nullptr) {
         translate_battle_hint_collection(cached_battle, "BattleHint", trigger);
@@ -5858,6 +6097,9 @@ void sync_text_data_set_battle_hints(void *text_data_set, const char *trigger) {
     }
     if (cached_ab != nullptr) {
         translate_battle_hint_collection(cached_ab, "BattleHint_AbnorBattle", trigger);
+    }
+    if (cached_introduce != nullptr) {
+        translate_introduce_character_collection(cached_introduce, trigger);
     }
 }
 
@@ -5939,26 +6181,6 @@ bool read_material_has_property(void *material, const char *property) {
     uint8_t value = 0;
     memcpy(&value, unboxed, sizeof(value));
     return value != 0;
-}
-
-bool read_material_vector_property(
-        void *material, const char *property, float vec[4]) {
-    if (material == nullptr || property == nullptr || vec == nullptr ||
-        g_material_get_vector_info == nullptr || g_runtime_invoke == nullptr ||
-        g_object_unbox == nullptr) {
-        return false;
-    }
-    void *prop_str = new_managed_string(property);
-    if (prop_str == nullptr) return false;
-    void *args[] = {prop_str};
-    void *exception = nullptr;
-    void *boxed = g_runtime_invoke(
-            g_material_get_vector_info, material, args, &exception);
-    void *unboxed = (exception == nullptr && boxed != nullptr) ?
-            g_object_unbox(boxed) : nullptr;
-    if (unboxed == nullptr) return false;
-    memcpy(vec, unboxed, sizeof(float) * 4);
-    return true;
 }
 
 // ============================================================================
@@ -6761,21 +6983,19 @@ void *get_or_create_special_chinese_material(
     entry.main_tex = synced_atlas;
 
     pthread_mutex_lock(&g_special_material_lock);
-    auto old = g_special_material_clones.find(source_material);
-    if (old != g_special_material_clones.end()) {
-        release_object_handle(old->second.source_weak);
-        release_object_handle(old->second.font_weak);
-        release_object_handle(old->second.clone_weak);
-        release_object_handle(old->second.clone_pin);
-    }
+    // A full sweep already releases the old entry on same-key replacement.
+    const auto release_handles = [](const SpecialMaterialCloneEntry &item) {
+        release_object_handle(item.source_weak);
+        release_object_handle(item.font_weak);
+        release_object_handle(item.clone_weak);
+        release_object_handle(item.clone_pin);
+    };
     if (g_special_material_clones.size() >= 512) {
-        for (const auto &kv : g_special_material_clones) {
-            release_object_handle(kv.second.source_weak);
-            release_object_handle(kv.second.font_weak);
-            release_object_handle(kv.second.clone_weak);
-            release_object_handle(kv.second.clone_pin);
-        }
+        for (const auto &kv : g_special_material_clones) release_handles(kv.second);
         g_special_material_clones.clear();
+    } else {
+        auto old = g_special_material_clones.find(source_material);
+        if (old != g_special_material_clones.end()) release_handles(old->second);
     }
     g_special_material_clones[source_material] = entry;
     g_chinese_special_materials.insert(clone);
@@ -7124,38 +7344,49 @@ bool contains_non_ascii_utf8(const std::string &text) {
     return false;
 }
 
-std::unordered_set<char16_t> g_preloaded_lyric_codepoints;
+std::unordered_set<uint32_t> g_preloaded_lyric_codepoints;
 void *g_preloaded_lyric_font = nullptr;
 
 void preload_lyric_cjk_glyphs_cached(void *font, const std::string &plain_text) {
     if (font == nullptr || plain_text.empty()) return;
-    std::u16string utf16;
-    if (!utf8_to_utf16(plain_text, &utf16)) return;
-    bool need_preload = false;
-    std::vector<char16_t> missing_chars;
+    std::unordered_set<uint32_t> pending;
+    size_t offset = 0;
+    uint32_t cp = 0;
+    while (decode_next_utf8_codepoint(plain_text, &offset, &cp)) {
+        if (cp >= 0x80) pending.insert(cp);
+    }
+    if (pending.empty()) return;
     pthread_mutex_lock(&g_special_material_lock);
     if (g_preloaded_lyric_font != font) {
         g_preloaded_lyric_codepoints.clear();
         g_preloaded_lyric_font = font;
     }
-    for (char16_t c : utf16) {
-        if ((c & 0xff80) == 0) continue;
-        if (g_preloaded_lyric_codepoints.find(c) == g_preloaded_lyric_codepoints.end()) {
-            need_preload = true;
-            missing_chars.push_back(c);
-        }
+    for (auto it = pending.begin(); it != pending.end();) {
+        if (g_preloaded_lyric_codepoints.count(*it)) it = pending.erase(it);
+        else ++it;
     }
     pthread_mutex_unlock(&g_special_material_lock);
-    if (!need_preload) return;
-    preload_cjk_glyphs(font, plain_text);
+    if (pending.empty()) return;
+
+    // A failed batch may still add some glyphs. Only cache verified results.
+    // A one-argument HasCharacter overload may take a 16-bit character.
+    if (!try_add_font_characters(font, plain_text)) {
+        for (auto it = pending.begin(); it != pending.end();) {
+            if (*it > 0xffff || !invoke_font_has_character(
+                    g_tmp_font_has_character_info, font, static_cast<int32_t>(*it))) {
+                it = pending.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (pending.empty()) return;
     pthread_mutex_lock(&g_special_material_lock);
     if (g_preloaded_lyric_font == font) {
         if (g_preloaded_lyric_codepoints.size() >= 8192) {
             g_preloaded_lyric_codepoints.clear();
         }
-        for (char16_t c : missing_chars) {
-            g_preloaded_lyric_codepoints.insert(c);
-        }
+        g_preloaded_lyric_codepoints.insert(pending.begin(), pending.end());
     }
     pthread_mutex_unlock(&g_special_material_lock);
 }
@@ -9814,7 +10045,301 @@ bool is_ascii_question_placeholder(const std::string &text) {
     return has_question;
 }
 
-void *prepare_tmp_text(void *instance, void *managed_text) {
+/** 大小写不敏感判断文本是否包含 `<ruby` 注音标签。 */
+bool contains_ruby_markup(const std::string &text) {
+    if (text.size() < 5) return false;
+    for (size_t i = 0; i + 4 < text.size(); ++i) {
+        if (text[i] == '<' &&
+            (text[i + 1] == 'r' || text[i + 1] == 'R') &&
+            (text[i + 2] == 'u' || text[i + 2] == 'U') &&
+            (text[i + 3] == 'b' || text[i + 3] == 'B') &&
+            (text[i + 4] == 'y' || text[i + 4] == 'Y')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** 根据运行时继承链查找目标注音 TMP 组件对应的原生 `set_uneditedText` 入口。 */
+bool resolve_ruby_set_unedited_for_instance(
+        void *instance, tmp_set_text_fn *fn_out, const void **info_out) {
+    if (instance == nullptr || g_object_get_class == nullptr || g_class_get_parent == nullptr) {
+        return false;
+    }
+    for (void *klass = g_object_get_class(instance); klass != nullptr;
+         klass = g_class_get_parent(klass)) {
+        if (klass == g_custom_ruby_tmp_ugui_class &&
+            g_original_custom_ruby_set_unedited != nullptr &&
+            g_custom_ruby_set_unedited_info != nullptr) {
+            if (fn_out != nullptr) *fn_out = g_original_custom_ruby_set_unedited;
+            if (info_out != nullptr) *info_out = g_custom_ruby_set_unedited_info;
+            return true;
+        }
+        if (klass == g_ruby_tmp_ugui_class &&
+            g_original_ruby_ugui_set_unedited != nullptr &&
+            g_ruby_ugui_set_unedited_info != nullptr) {
+            if (fn_out != nullptr) *fn_out = g_original_ruby_ugui_set_unedited;
+            if (info_out != nullptr) *info_out = g_ruby_ugui_set_unedited_info;
+            return true;
+        }
+        if (klass == g_ruby_tmp_3d_class &&
+            g_original_ruby_3d_set_unedited != nullptr &&
+            g_ruby_3d_set_unedited_info != nullptr) {
+            if (fn_out != nullptr) *fn_out = g_original_ruby_3d_set_unedited;
+            if (info_out != nullptr) *info_out = g_ruby_3d_set_unedited_info;
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * 在原生注音排版器测量基文字与注音字符宽度前，提前为该注音组件套用中文字体并预载汉字字形，
+ * 确保 `CustomReplaceRubyTags` 按真实中文字体字宽居中对齐上标注音。
+ */
+void prepare_ruby_component_chinese_font(
+        void *instance, const std::string &source_for_state, const std::string &display_text) {
+    if (instance == nullptr || !ensure_tmp_font() ||
+        g_tmp_get_font == nullptr || g_tmp_set_font == nullptr) {
+        return;
+    }
+    void *current_font = g_tmp_get_font(instance, g_tmp_get_font_info);
+    bool already_chinese = current_font == g_tmp_font_asset ||
+            current_font == g_tmp_regular_font_asset;
+    if (!already_chinese) {
+        TmpComponentState source_state = capture_tmp_component_state(
+                instance, current_font, count_visible_codepoints(source_for_state));
+        std::string component_name = read_unity_object_name(instance);
+        std::string parent_name = read_unity_parent_name(instance);
+        void *chinese_font = preferred_chinese_font(source_state, component_name, parent_name);
+        if (chinese_font != nullptr) {
+            preload_cjk_glyphs(chinese_font, strip_tmp_tags_for_glyph_preload(display_text));
+            g_tmp_set_font(instance, chinese_font, g_tmp_set_font_info);
+            ensure_translated_tmp_material(instance);
+        }
+    } else if (current_font != nullptr) {
+        preload_cjk_glyphs(current_font, strip_tmp_tags_for_glyph_preload(display_text));
+    }
+}
+
+// StorySystem.StoryManager.TrySplitMarkerContent is static and receives the
+// complete localized line, before the marker player sees either timed run.
+using marker_split_fn = bool (*)(void *, void **, void **, int32_t *, const void *);
+marker_split_fn g_original_marker_split = nullptr;
+
+void register_marker_outputs(const limbus_subtitle::Pair &pair, const char *stage) {
+    pthread_mutex_lock(&g_font_state_lock);
+    g_translated_managed_texts.insert(pair.first);
+    g_translated_managed_texts.insert(pair.second);
+    pthread_mutex_unlock(&g_font_state_lock);
+    static std::atomic<uint64_t> hits{0};
+    auto n = hits.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 24) LT_LOGI("Story subtitle split stage=%s hits=%llu bytes=%zu/%zu",
+                         stage, static_cast<unsigned long long>(n),
+                         pair.first.size(), pair.second.size());
+}
+
+bool replacement_marker_split(void *content, void **first, void **second,
+                              int32_t *second_characters, const void *method) {
+    if (g_original_marker_split == nullptr) return false;
+    auto original = [&]() {
+        return g_original_marker_split(content, first, second, second_characters, method);
+    };
+    if (!content || !first || !second || !second_characters || !g_string_length) return original();
+    const std::string source = read_managed_string_value(content);
+    limbus_subtitle::Translation t;
+    if (!g_subtitle_index.lookup(source, &t) || !is_usable_display_text(t.full)) return original();
+
+    // Try the translated sentence first. Only accept both parts together, at
+    // the corresponding punctuation boundary, with the engine's own count.
+    void *full = new_managed_string(t.full);
+    ManagedObjectPin pin(full);
+    if (!pin.held()) return original();
+    void *a = nullptr, *b = nullptr;
+    int32_t count = 0;
+    if (g_original_marker_split(full, &a, &b, &count, method) && a && b &&
+        read_managed_string_value(a) == t.zh.first &&
+        read_managed_string_value(b) == t.zh.second) {
+        *first = a;
+        *second = b;
+        *second_characters = count;
+        register_marker_outputs(t.zh, "full");
+        return true;
+    }
+
+    // Some versions only recognize Japanese delimiters. Confirm the actual
+    // split on the original before projecting it to the aligned Chinese runs.
+    if (!original()) return false;
+    if (!*first || !*second || read_managed_string_value(*first) != t.jp.first ||
+        read_managed_string_value(*second) != t.jp.second) return true;
+    limbus_subtitle::Line old_second, new_second;
+    if (!old_second.parse(t.jp.second) || !new_second.parse(t.zh.second)) return true;
+    std::u16string old_body, new_body;
+    if (!utf8_to_utf16(old_second.body, &old_body) || !utf8_to_utf16(new_second.body, &new_body) ||
+        *second_characters != static_cast<int32_t>(old_body.size())) return true;
+    a = new_managed_string(t.zh.first);
+    ManagedObjectPin first_pin(a);
+    if (!first_pin.held()) return true;
+    b = new_managed_string(t.zh.second);
+    if (!b) return true;
+    *first = a;
+    *second = b;
+    *second_characters = static_cast<int32_t>(new_body.size());
+    register_marker_outputs(t.zh, "aligned");
+    return true;
+}
+
+// Fallback for paths that receive only a fragment. Never expose the short
+// keys to menu text, terms, or the normal full-text translation tables.
+void *translate_marker_fragment(void *instance, const std::string &source) {
+    std::string result;
+    if (!instance || source.size() < 6 || source.size() > 1200 ||
+        (source.back() != '>' && source.compare(source.size() - 3, 3, "、") != 0 &&
+         source.compare(source.size() - 3, 3, "，") != 0 &&
+         source.compare(source.size() - 3, 3, "。") != 0) ||
+        !g_subtitle_index.fragment(source, &result) ||
+        !contains_japanese_kana(source) || g_index.count(source) ||
+        g_fallback_index.count(source) || !is_usable_display_text(result)) return nullptr;
+    const std::string name = read_unity_object_name(instance);
+    if (name != "RubyLayout" && name != "Subtitle" && name != "StorySubtitleOutgoing" &&
+        name.compare(0, 10, "EndingText") != 0 && name.compare(0, 13, "StorySubtitle") != 0) {
+        const std::string parent = read_unity_parent_name(instance);
+        if (parent != "StoryMarkerSubtitles" && parent != "StoryProduceSubtitles" &&
+            parent != "LastVoiceAmbience") return nullptr;
+    }
+    void *translated = new_managed_string(result);
+    if (!translated || !remember_translation_owned_string(translated)) return nullptr;
+    pthread_mutex_lock(&g_font_state_lock);
+    g_translated_managed_texts.insert(result);
+    pthread_mutex_unlock(&g_font_state_lock);
+    static std::atomic<uint64_t> hits{0};
+    if (hits.fetch_add(1, std::memory_order_relaxed) < 24)
+        LT_LOGI("Story subtitle split stage=fragment name=%s bytes=%zu", name.c_str(), source.size());
+    return translated;
+}
+
+struct RubyExpandedTranslationScope {
+    void *previous;
+    explicit RubyExpandedTranslationScope(void *instance)
+            : previous(g_active_ruby_translated_instance) {
+        g_active_ruby_translated_instance = instance;
+    }
+    ~RubyExpandedTranslationScope() {
+        g_active_ruby_translated_instance = previous;
+    }
+};
+
+/**
+ * 拦截 `RubyTextMeshPro*` 上游 `set_uneditedText(string)`：
+ * 仅当原文或译文包含 `<ruby` 注音标签时在上游提前翻译并交由原生注音排版器展开；
+ * 其余 99% 不含 `<ruby` 的普通剧情文本原样放行，继续沿用既有 `TMP_Text.set_text()` 链路。
+ */
+void invoke_ruby_set_unedited_text(
+        void *instance, void *managed_text, const void *method,
+        tmp_set_text_fn original, const char *label) {
+    if (original == nullptr) return;
+    if (instance == nullptr || managed_text == nullptr ||
+        g_active_ruby_translated_instance == instance) {
+        original(instance, managed_text, method);
+        return;
+    }
+    const std::string source = read_managed_string_value(managed_text);
+    if (source.empty()) {
+        original(instance, managed_text, method);
+        return;
+    }
+    const bool source_has_ruby = contains_ruby_markup(source);
+    if (!source_has_ruby && !contains_non_ascii_utf8(source)) {
+        original(instance, managed_text, method);
+        return;
+    }
+    if (!source_has_ruby) {
+        void *fragment = translate_marker_fragment(instance, source);
+        if (fragment) {
+            original(instance, fragment, method);
+            return;
+        }
+    }
+    void *translated = translate_managed_string(managed_text);
+    if (translated == nullptr || translated == managed_text) {
+        original(instance, managed_text, method);
+        return;
+    }
+    const std::string translated_utf8 = read_managed_string_value(translated);
+    const bool translated_has_ruby = contains_ruby_markup(translated_utf8);
+    if (!source_has_ruby && !translated_has_ruby) {
+        // 不含注音的普通剧情交回既有 TMP_Text.set_text 路径，避免扩大影响面。
+        original(instance, managed_text, method);
+        return;
+    }
+    prepare_ruby_component_chinese_font(instance, source, translated_utf8);
+    uint64_t hits = g_ruby_unedited_translations.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (hits <= 30 || hits % 100 == 0) {
+        LT_LOGI("Ruby uneditedText translated count=%llu hook=%s name=%s srcRuby=%d dstRuby=%d",
+                static_cast<unsigned long long>(hits),
+                label == nullptr ? "-" : label,
+                read_unity_object_name(instance).c_str(),
+                source_has_ruby ? 1 : 0, translated_has_ruby ? 1 : 0);
+    }
+    RubyExpandedTranslationScope scope(instance);
+    original(instance, translated, method);
+}
+
+void replacement_custom_ruby_set_unedited_text(
+        void *instance, void *managed_text, const void *method) {
+    invoke_ruby_set_unedited_text(
+            instance, managed_text, method, g_original_custom_ruby_set_unedited,
+            "CustomRubyTextMeshProUGUI.set_uneditedText");
+}
+
+void replacement_ruby_ugui_set_unedited_text(
+        void *instance, void *managed_text, const void *method) {
+    invoke_ruby_set_unedited_text(
+            instance, managed_text, method, g_original_ruby_ugui_set_unedited,
+            "RubyTextMeshProUGUI.set_uneditedText");
+}
+
+void replacement_ruby_3d_set_unedited_text(
+        void *instance, void *managed_text, const void *method) {
+    invoke_ruby_set_unedited_text(
+            instance, managed_text, method, g_original_ruby_3d_set_unedited,
+            "RubyTextMeshPro.set_uneditedText");
+}
+
+bool is_story_ruby_prefix(const std::string &text) {
+    if (text.find('<') == std::string::npos || g_story_ruby_lines.empty()) return false;
+    const size_t last = text.rfind('<');
+    if (!contains_ruby_markup(text) && (text.size() - last >= 5 ||
+        text.compare(last, std::string::npos, "<ruby", text.size() - last) != 0)) return false;
+    auto line = std::lower_bound(g_story_ruby_lines.begin(), g_story_ruby_lines.end(), text);
+    return line != g_story_ruby_lines.end() && line->compare(0, text.size(), text) == 0;
+}
+
+void *expand_story_ruby(void *instance, void *original, const std::string &text,
+                        bool partial) {
+    if (resolve_ruby_set_unedited_for_instance(instance, nullptr, nullptr)) return original;
+    void *font = g_tmp_get_font == nullptr ? nullptr : g_tmp_get_font(instance, g_tmp_get_font_info);
+    std::string layout;
+    if (!limbus_story_ruby::expand(text, font != nullptr && font == g_tmp_font_asset,
+                                   partial, layout)) return original;
+    void *result = new_managed_string(layout);
+    if (result == nullptr || !remember_translation_owned_string(result)) return original;
+    if (layout.find("<voffset=") != std::string::npos) {
+        pthread_mutex_lock(&g_font_state_lock);
+        g_translated_managed_texts.insert(layout);
+        pthread_mutex_unlock(&g_font_state_lock);
+        if (font != nullptr) preload_cjk_glyphs(font, strip_tmp_tags_for_glyph_preload(layout));
+        static std::atomic<uint64_t> count{0};
+        uint64_t hits = count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (hits <= 20 || hits % 100 == 0) {
+            LT_LOGI("Story ruby expanded name=[Text]Serif hits=%llu partial=%d bytes=%zu",
+                    static_cast<unsigned long long>(hits), partial ? 1 : 0, text.size());
+        }
+    }
+    return result;
+}
+
+void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_font) {
     if (is_battle_lyric_tmp(instance)) {
         if (ensure_tmp_font() && g_tmp_font_asset != nullptr) {
             if (g_tmp_get_font != nullptr && g_tmp_set_font != nullptr &&
@@ -9833,6 +10358,18 @@ void *prepare_tmp_text(void *instance, void *managed_text) {
         return managed_text;
     }
     void *replacement = managed_text;
+    if (instance != nullptr && managed_text != nullptr && g_active_ruby_translated_instance == instance) {
+        // 处于上游 `set_uneditedText` 原生注音展开期间：当前字符串为游戏刚生成的
+        // `<voffset>/<size>/<space>` 排版中文串，直接保留并锁定中文字体，不做二次翻译或字体还原。
+        const std::string expanded = read_managed_string_value(managed_text);
+        if (!expanded.empty()) {
+            pthread_mutex_lock(&g_font_state_lock);
+            g_translated_managed_texts.insert(expanded);
+            pthread_mutex_unlock(&g_font_state_lock);
+            prepare_ruby_component_chinese_font(instance, expanded, expanded);
+        }
+        return managed_text;
+    }
     if (instance != nullptr && managed_text != nullptr && g_string_length != nullptr &&
         g_string_chars != nullptr && g_string_new_utf16 != nullptr) {
         refresh_tmp_visual_colors(instance);
@@ -9847,9 +10384,13 @@ void *prepare_tmp_text(void *instance, void *managed_text) {
             const bool special_cjk_continuation =
                     has_pre_state && pre_state.preserve_special_effect &&
                     non_ascii_source && !has_japanese_kana;
-            const bool typewriter_source_continuation =
-                    has_pre_state && non_ascii_source && !has_japanese_kana &&
-                    is_tmp_typewriter_continuation(instance, source);
+            const std::string component_name = read_unity_object_name(instance);
+            const std::string parent_name = read_unity_parent_name(instance);
+            const bool ending_control = is_chapter10_ending_text(component_name, parent_name);
+            const bool ending_prefix = ending_control && matches_ending_prefix(instance, source);
+            const bool typewriter_source_continuation = ending_prefix ||
+                    (has_pre_state && non_ascii_source && !has_japanese_kana &&
+                     is_tmp_typewriter_continuation(instance, source));
             // A recycled list row can receive a new price or label while still
             // carrying the Chinese font style from its previous item. Restore the
             // pristine component before taking a new snapshot; otherwise the old
@@ -9897,9 +10438,13 @@ void *prepare_tmp_text(void *instance, void *managed_text) {
                 }
             }
 
-            replacement = typewriter_source_continuation
-                    ? managed_text
-                    : translate_managed_string(managed_text);
+            const bool story_ruby_input = is_story_ruby_prefix(source) &&
+                    read_unity_object_name(instance) == "[Text]Serif" &&
+                    read_unity_parent_name(instance) == "rect_texts";
+            if (!typewriter_source_continuation && !story_ruby_input) {
+                void *fragment = translate_marker_fragment(instance, source);
+                replacement = fragment ? fragment : translate_managed_string(managed_text);
+            }
             // Shop costs use ASCII question marks as a deliberate game-font
             // placeholder. Replacing them with full-width Chinese question marks
             // changes their advance widths and leaves visible gaps around the cost.
@@ -10002,6 +10547,35 @@ void *prepare_tmp_text(void *instance, void *managed_text) {
             if (replacement != managed_text && !ensure_tmp_font()) {
                 return managed_text;
             }
+            const bool complete_story_ruby = story_ruby_input && std::binary_search(
+                    g_story_ruby_lines.begin(), g_story_ruby_lines.end(), source);
+            if ((replacement != managed_text || complete_story_ruby) &&
+                g_active_ruby_translated_instance != instance) {
+                const std::string candidate_ruby = read_managed_string_value(replacement);
+                tmp_set_text_fn ruby_unedited_fn = nullptr;
+                const void *ruby_unedited_info = nullptr;
+                if (contains_ruby_markup(candidate_ruby) &&
+                    resolve_ruby_set_unedited_for_instance(
+                            instance, &ruby_unedited_fn, &ruby_unedited_info)) {
+                    // 兜底防绕过：若调用方直接走 TMP_Text.set_text 而目标实例为 RubyTextMeshPro*，
+                    // 自动转交原生 set_uneditedText 展开 `<ruby=...>`，杜绝标签裸露。
+                    prepare_ruby_component_chinese_font(instance, source, candidate_ruby);
+                    uint64_t redirects = g_ruby_fallback_redirections.fetch_add(
+                            1, std::memory_order_relaxed) + 1;
+                    if (redirects <= 30 || redirects % 100 == 0) {
+                        LT_LOGI("Ruby TMP fallback redirected count=%llu name=%s chars=%zu",
+                                static_cast<unsigned long long>(redirects),
+                                read_unity_object_name(instance).c_str(),
+                                candidate_ruby.size());
+                    }
+                    {
+                        RubyExpandedTranslationScope scope(instance);
+                        ruby_unedited_fn(instance, replacement, ruby_unedited_info);
+                    }
+                    g_suppress_tmp_text_submission = true;
+                    return replacement;
+                }
+            }
             replacement = apply_tmp_component_layout_markup(instance, replacement);
             std::string display_text;
             int32_t display_length = g_string_length(replacement);
@@ -10027,8 +10601,6 @@ void *prepare_tmp_text(void *instance, void *managed_text) {
                     g_tmp_get_font(instance, g_tmp_get_font_info);
             bool already_chinese = current_font == g_tmp_font_asset ||
                     current_font == g_tmp_regular_font_asset;
-            std::string component_name = read_unity_object_name(instance);
-            std::string parent_name = read_unity_parent_name(instance);
             const bool egogift_name =
                     is_mirror_dungeon_gift_or_shop_name(component_name, parent_name);
             const bool mirror_reward_ui =
@@ -10047,13 +10619,17 @@ void *prepare_tmp_text(void *instance, void *managed_text) {
             const bool is_special_mat_control =
                     special_cjk_continuation ||
                     is_special_effect_tmp_material(current_shared_mat);
-            const bool typewriter_progression =
-                    update_tmp_typewriter_progression(instance, display_text);
+            const bool ending_prefill = ending_control && is_special_mat_control &&
+                    !display_text.empty() && replacement != managed_text &&
+                    is_translated_managed_string(replacement);
+            const bool typewriter_progression = update_tmp_typewriter_progression(
+                    instance, display_text, ending_control, ending_prefill);
             const bool is_ending_or_special_story =
                     component_name.find("EndingText") != std::string::npos ||
                     parent_name.find("LastVoiceAmbience") != std::string::npos;
             const bool allow_ellipsis_restoration =
                     !display_text.empty() &&
+                    !story_ruby_input &&
                     !special_cjk_continuation &&
                     !(has_pre_state && pre_state.preserve_special_effect) &&
                     !is_special_mat_control &&
@@ -10101,7 +10677,7 @@ void *prepare_tmp_text(void *instance, void *managed_text) {
                     remember_full_skill_title(instance, display_text);
                 }
             }
-            bool translated = is_translated_managed_string(replacement);
+            bool translated = story_ruby_input || is_translated_managed_string(replacement);
             const bool loading_hint_title =
                     is_loading_screen_hint_title(display_text);
             const bool battle_winrate_label =
@@ -10214,6 +10790,9 @@ void *prepare_tmp_text(void *instance, void *managed_text) {
                                           source_state.font_style & ~1);
                     }
                     g_tmp_set_font(instance, chinese_font, g_tmp_set_font_info);
+                    // Sync the first font switch after the setter, just like a complete
+                    // translation. Never register partial strings as global translations.
+                    sync_ending_font = ending_prefix;
                     // Rebuild UI/popup/shop and battle skill banner controls with
                     // ignoreActiveState=true so every character is resolved from
                     // the target Chinese font before the panel becomes visible.
@@ -10357,6 +10936,13 @@ void *prepare_tmp_text(void *instance, void *managed_text) {
                     }
                 }
             }
+            // Keep the raw prefix in the progression cache. Expand only at the final
+            // submission, after font selection, even for already translated strings.
+            if (translated && component_name == "[Text]Serif" && parent_name == "rect_texts" &&
+                (story_ruby_input || contains_ruby_markup(display_text))) {
+                const bool partial = story_ruby_input && !complete_story_ruby;
+                replacement = expand_story_ruby(instance, replacement, display_text, partial);
+            }
             if (replacement != managed_text) {
                 uint64_t hits = __atomic_add_fetch(&g_translation_hits, 1, __ATOMIC_RELAXED);
                 if (hits == 1 || hits % 500 == 0) {
@@ -10442,7 +11028,7 @@ bool resubmit_known_tmp_text_if_empty(void *instance, const char *stage) {
     return true;
 }
 
-void finalize_tmp_text(void *instance, void *managed_text) {
+void finalize_tmp_text(void *instance, void *managed_text, bool sync_ending_font) {
     if (instance == nullptr || managed_text == nullptr) {
         return;
     }
@@ -10450,7 +11036,7 @@ void finalize_tmp_text(void *instance, void *managed_text) {
         return;
     }
     const bool promoted_rebuild = has_pending_tmp_rebuild(instance);
-    if (!is_translated_managed_string(managed_text) && !promoted_rebuild) {
+    if (!sync_ending_font && !is_translated_managed_string(managed_text) && !promoted_rebuild) {
         return;
     }
     TmpComponentState state;
@@ -10889,7 +11475,8 @@ void invoke_tmp_char_text(
     }
     const std::string source = read_managed_string_value(managed_text);
     const char *probe_kind = known_text_probe_kind(source);
-    void *replacement = prepare_tmp_text(instance, managed_text);
+    bool sync_ending_font = false;
+    void *replacement = prepare_tmp_text(instance, managed_text, sync_ending_font);
     if (g_suppress_tmp_text_submission) {
         return;
     }
@@ -10909,7 +11496,7 @@ void invoke_tmp_char_text(
             }
         }
         g_original_tmp_set_text_one(instance, replacement, g_tmp_set_text_one_info);
-        finalize_tmp_text(instance, replacement);
+        finalize_tmp_text(instance, replacement, sync_ending_font);
         return;
     }
     if (probe_kind != nullptr) {
@@ -10924,6 +11511,7 @@ void invoke_tmp_char_text(
     } else if (original_char != nullptr) {
         original_char(instance, array, method);
     }
+    if (sync_ending_font) finalize_tmp_text(instance, replacement, true);
 }
 
 void replacement_tmp_set_text_chars(
@@ -10974,22 +11562,24 @@ void replacement_game_object_set_active(
 
 void replacement_tmp_set_text(void *instance, void *managed_text, const void *method) {
     g_suppress_tmp_text_submission = false;
-    void *replacement = prepare_tmp_text(instance, managed_text);
+    bool sync_ending_font = false;
+    void *replacement = prepare_tmp_text(instance, managed_text, sync_ending_font);
     if (g_suppress_tmp_text_submission) {
         return;
     }
     g_original_tmp_set_text(instance, replacement, method);
-    finalize_tmp_text(instance, replacement);
+    finalize_tmp_text(instance, replacement, sync_ending_font);
 }
 
 void replacement_tmp_set_text_one(void *instance, void *managed_text, const void *method) {
     g_suppress_tmp_text_submission = false;
-    void *replacement = prepare_tmp_text(instance, managed_text);
+    bool sync_ending_font = false;
+    void *replacement = prepare_tmp_text(instance, managed_text, sync_ending_font);
     if (g_suppress_tmp_text_submission) {
         return;
     }
     g_original_tmp_set_text_one(instance, replacement, method);
-    finalize_tmp_text(instance, replacement);
+    finalize_tmp_text(instance, replacement, sync_ending_font);
 }
 
 void replacement_ui_set_text(void *instance, void *managed_text, const void *method) {
@@ -11094,6 +11684,89 @@ void *replacement_text_data_set_get_ab_battle_hint(void *instance, const void *m
     return result;
 }
 
+void *replacement_text_data_set_get_introduce_character(void *instance, const void *method) {
+    void *result = g_original_text_data_set_get_introduce_character == nullptr ? nullptr :
+            g_original_text_data_set_get_introduce_character(instance, method);
+    if (instance != nullptr) {
+        pthread_mutex_lock(&g_battle_hint_sync_lock);
+        g_last_text_data_set = instance;
+        if (result != nullptr) g_introduce_character_list_instance = result;
+        pthread_mutex_unlock(&g_battle_hint_sync_lock);
+    }
+    if (result != nullptr) {
+        translate_introduce_character_collection(result, "TextDataSet.get_IntroduceCharacter");
+    }
+    return result;
+}
+
+void *prepare_introduce_character_runtime_objects(void *instance, void *arg0, const char *trigger) {
+    sync_text_data_set_battle_hints(nullptr, trigger);
+    if (instance != nullptr) {
+        translate_object_graph(instance);
+    }
+    if (arg0 != nullptr && reinterpret_cast<uintptr_t>(arg0) > 0x10000u) {
+        void *arg0_klass = g_object_get_class == nullptr ? nullptr : g_object_get_class(arg0);
+        const char *arg0_name =
+                (arg0_klass != nullptr && g_class_get_name != nullptr) ?
+                g_class_get_name(arg0_klass) : nullptr;
+        if (arg0_name != nullptr && strcmp(arg0_name, "String") == 0) {
+            void *translated = translate_managed_string(arg0);
+            if (translated != nullptr) return translated;
+            return arg0;
+        }
+        translate_object_graph(arg0);
+    }
+    return arg0;
+}
+
+void replacement_introduce_desc_start_print0(void *instance, const void *method) {
+    prepare_introduce_character_runtime_objects(
+            instance, nullptr, "StoryIntroduceCharacterDescription.StartPrint");
+    if (g_original_introduce_desc_start_print0 != nullptr) {
+        g_original_introduce_desc_start_print0(instance, method);
+    }
+}
+
+void replacement_introduce_desc_start_print1(void *instance, void *arg0, const void *method) {
+    void *effective_arg0 = prepare_introduce_character_runtime_objects(
+            instance, arg0, "StoryIntroduceCharacterDescription.StartPrint(1)");
+    if (g_original_introduce_desc_start_print1 != nullptr) {
+        g_original_introduce_desc_start_print1(instance, effective_arg0, method);
+    }
+}
+
+void replacement_introduce_effects_play_desc0(void *instance, const void *method) {
+    prepare_introduce_character_runtime_objects(
+            instance, nullptr, "StoryIntroduceCharacterEffects.PlayDescriptionText");
+    if (g_original_introduce_effects_play_desc0 != nullptr) {
+        g_original_introduce_effects_play_desc0(instance, method);
+    }
+}
+
+void replacement_introduce_effects_play_desc1(void *instance, void *arg0, const void *method) {
+    void *effective_arg0 = prepare_introduce_character_runtime_objects(
+            instance, arg0, "StoryIntroduceCharacterEffects.PlayDescriptionText(1)");
+    if (g_original_introduce_effects_play_desc1 != nullptr) {
+        g_original_introduce_effects_play_desc1(instance, effective_arg0, method);
+    }
+}
+
+void replacement_introduce_effects_play_intro0(void *instance, const void *method) {
+    prepare_introduce_character_runtime_objects(
+            instance, nullptr, "StoryIntroduceCharacterEffects.PlayIntroduceText");
+    if (g_original_introduce_effects_play_intro0 != nullptr) {
+        g_original_introduce_effects_play_intro0(instance, method);
+    }
+}
+
+void replacement_introduce_effects_play_intro1(void *instance, void *arg0, const void *method) {
+    void *effective_arg0 = prepare_introduce_character_runtime_objects(
+            instance, arg0, "StoryIntroduceCharacterEffects.PlayIntroduceText(1)");
+    if (g_original_introduce_effects_play_intro1 != nullptr) {
+        g_original_introduce_effects_play_intro1(instance, effective_arg0, method);
+    }
+}
+
 std::string identify_known_battle_hint_table_for_list(void *instance) {
     if (instance == nullptr) return {};
     std::string table;
@@ -11189,8 +11862,6 @@ void replacement_battle_lyrics_init(
         void *instance, void *managed_text, float duration, int32_t ground,
         bool upper, int32_t vocal_id, const void *method) {
     static const char *const kTmpFields[] = {"tmp"};
-    static const char *const kCurFontInfoFields[] = {"_curFontInfo"};
-    (void)kCurFontInfoFields;
 
     void *tmp_before = read_named_object_field(instance, kTmpFields, 1);
     if (tmp_before != nullptr) {
@@ -11334,12 +12005,13 @@ void replacement_battle_lyrics_reset_presentation_color(
 void replacement_tmp_set_text_string(void *instance, void *managed_text, bool sync_input,
                                      const void *method) {
     g_suppress_tmp_text_submission = false;
-    void *replacement = prepare_tmp_text(instance, managed_text);
+    bool sync_ending_font = false;
+    void *replacement = prepare_tmp_text(instance, managed_text, sync_ending_font);
     if (g_suppress_tmp_text_submission) {
         return;
     }
     g_original_tmp_set_text_string(instance, replacement, sync_input, method);
-    finalize_tmp_text(instance, replacement);
+    finalize_tmp_text(instance, replacement, sync_ending_font);
 }
 
 int32_t replacement_get_language(void *instance, const void *method) {
@@ -11640,9 +12312,22 @@ bool load_index_file(const char *path) {
     g_terms.swap(loaded_terms);
     g_fallback_index.swap(loaded_fallback);
     g_context_index.swap(loaded_context);
+    g_subtitle_index.clear();
+    for (const auto &entry : g_context_index) g_subtitle_index.add(entry.first, entry.second);
+    LT_LOGI("Story subtitle aligned lines=%zu", g_subtitle_index.size());
     g_battle_hint_index.swap(loaded_battle_hint);
     g_keyword_alias_index.swap(loaded_keyword_aliases);
     g_keyword_name_index.swap(loaded_keyword_names);
+    g_story_ruby_lines.clear();
+    for (const auto *table : {&g_index, &g_fallback_index, &g_context_index}) {
+        for (const auto &entry : *table) {
+            if (entry.second.find('<') != std::string::npos && contains_ruby_markup(entry.second))
+                g_story_ruby_lines.push_back(entry.second);
+        }
+    }
+    std::sort(g_story_ruby_lines.begin(), g_story_ruby_lines.end());
+    g_story_ruby_lines.erase(std::unique(g_story_ruby_lines.begin(), g_story_ruby_lines.end()),
+                             g_story_ruby_lines.end());
     // 需在主表与回退表全部就位后再构建规范化及碎片派生索引。
     rebuild_rich_text_canonical_index();
     rebuild_package_line_break_index(g_index);
@@ -12064,6 +12749,11 @@ bool report_il2cpp_resolver(const MappedElfResolver &resolver, bool query_domain
     void *tmp_text_class = nullptr;
     void *tmp_text_ugui_class = nullptr;
     void *tmp_text_3d_class = nullptr;
+    void *custom_ruby_tmp_ugui_class = nullptr;
+    void *ruby_tmp_ugui_class = nullptr;
+    void *ruby_tmp_3d_class = nullptr;
+    void *introduce_desc_class = nullptr;
+    void *introduce_effects_class = nullptr;
     void *ui_text_class = nullptr;
     void *text_mesh_class = nullptr;
     void *game_object_class = nullptr;
@@ -12081,6 +12771,7 @@ bool report_il2cpp_resolver(const MappedElfResolver &resolver, bool query_domain
     void *tmp_text_utilities_class = nullptr;
     void *shader_utilities_class = nullptr;
     void *battle_lyrics_class = nullptr;
+    void *story_manager_class = nullptr;
     void *bgm_lyrics_list_class = nullptr;
     void *text_mat_setter_class = nullptr;
     void *battle_effect_mgr_class = nullptr;
@@ -12134,6 +12825,12 @@ bool report_il2cpp_resolver(const MappedElfResolver &resolver, bool query_domain
                 } else if (name != nullptr && strcmp(name, "AskAfterDefeatBattlePopup") == 0) {
                     ask_defeat_popup_class = klass;
                 } else if (name != nullptr &&
+                           strcmp(name, "StoryIntroduceCharacterDescription") == 0) {
+                    introduce_desc_class = klass;
+                } else if (name != nullptr &&
+                           strcmp(name, "StoryIntroduceCharacterEffects") == 0) {
+                    introduce_effects_class = klass;
+                } else if (name != nullptr &&
                            (strcmp(name, "OutterGradiantEffectController") == 0 ||
                             strcmp(name, "BattleEffectManager") == 0)) {
                     if (battle_effect_mgr_class == nullptr ||
@@ -12144,6 +12841,9 @@ bool report_il2cpp_resolver(const MappedElfResolver &resolver, bool query_domain
                     }
                 }
             }
+        }
+        if (story_manager_class == nullptr) {
+            story_manager_class = class_from_name(image, "StorySystem", "StoryManager");
         }
         if (tmp_method == nullptr) {
             void *klass = class_from_name(image, "TMPro", "TMP_Text");
@@ -12159,6 +12859,18 @@ bool report_il2cpp_resolver(const MappedElfResolver &resolver, bool query_domain
         if (tmp_text_3d_class == nullptr) {
             tmp_text_3d_class =
                     class_from_name(image, "TMPro", "TextMeshPro");
+        }
+        if (custom_ruby_tmp_ugui_class == nullptr) {
+            custom_ruby_tmp_ugui_class =
+                    class_from_name(image, "TMPro", "CustomRubyTextMeshProUGUI");
+        }
+        if (ruby_tmp_ugui_class == nullptr) {
+            ruby_tmp_ugui_class =
+                    class_from_name(image, "TMPro", "RubyTextMeshProUGUI");
+        }
+        if (ruby_tmp_3d_class == nullptr) {
+            ruby_tmp_3d_class =
+                    class_from_name(image, "TMPro", "RubyTextMeshPro");
         }
         if (ui_method == nullptr) {
             void *klass = class_from_name(image, "UnityEngine.UI", "Text");
@@ -13007,6 +13719,77 @@ bool report_il2cpp_resolver(const MappedElfResolver &resolver, bool query_domain
                 reinterpret_cast<void **>(&g_original_bgm_lyrics_get_data),
                 "BgmLyricsJsonDataList.GetLyricsData");
 
+        g_custom_ruby_tmp_ugui_class = custom_ruby_tmp_ugui_class;
+        g_ruby_tmp_ugui_class = ruby_tmp_ugui_class;
+        g_ruby_tmp_3d_class = ruby_tmp_3d_class;
+        auto attach_ruby_unedited_hook = [&](void *klass, const void **info_out,
+                                             void *replacement, tmp_set_text_fn *orig_out,
+                                             const char *label) {
+            if (klass == nullptr || class_get_method_from_name == nullptr) return;
+            const void *method = class_get_method_from_name(klass, "set_uneditedText", 1);
+            if (method == nullptr) return;
+            if (method_get_param != nullptr && type_get_name != nullptr && il2cpp_free != nullptr) {
+                char *p0 = type_get_name(method_get_param(method, 0));
+                const bool is_string = p0 != nullptr && strcmp(p0, "System.String") == 0;
+                if (p0 != nullptr) il2cpp_free(p0);
+                if (!is_string) return;
+            }
+            if (info_out != nullptr) *info_out = method;
+            install_il2cpp_method_hook_safe(klass, method, replacement, orig_out, label);
+        };
+        attach_ruby_unedited_hook(
+                custom_ruby_tmp_ugui_class, &g_custom_ruby_set_unedited_info,
+                reinterpret_cast<void *>(replacement_custom_ruby_set_unedited_text),
+                &g_original_custom_ruby_set_unedited,
+                "CustomRubyTextMeshProUGUI.set_uneditedText");
+        attach_ruby_unedited_hook(
+                ruby_tmp_ugui_class, &g_ruby_ugui_set_unedited_info,
+                reinterpret_cast<void *>(replacement_ruby_ugui_set_unedited_text),
+                &g_original_ruby_ugui_set_unedited,
+                "RubyTextMeshProUGUI.set_uneditedText");
+        attach_ruby_unedited_hook(
+                ruby_tmp_3d_class, &g_ruby_3d_set_unedited_info,
+                reinterpret_cast<void *>(replacement_ruby_3d_set_unedited_text),
+                &g_original_ruby_3d_set_unedited,
+                "RubyTextMeshPro.set_uneditedText");
+        LT_LOGI("Ruby TMP hooks custom=%p/%p ugui=%p/%p 3d=%p/%p",
+                custom_ruby_tmp_ugui_class,
+                reinterpret_cast<void *>(g_original_custom_ruby_set_unedited),
+                ruby_tmp_ugui_class,
+                reinterpret_cast<void *>(g_original_ruby_ugui_set_unedited),
+                ruby_tmp_3d_class,
+                reinterpret_cast<void *>(g_original_ruby_3d_set_unedited));
+
+        // This is a static bool method with three by-reference outputs. Refuse
+        // a changed signature instead of assuming that the arity is sufficient.
+        const void *split_method = story_manager_class == nullptr ? nullptr :
+                class_get_method_from_name(story_manager_class, "TrySplitMarkerContent", 4);
+        using type_is_byref_fn = bool (*)(const void *);
+        const auto is_byref = resolver.resolve<type_is_byref_fn>("il2cpp_type_is_byref");
+        auto type_matches = [&](const void *type, const char *expected) {
+            if (!type || !type_get_name || !il2cpp_free) return false;
+            char *name = type_get_name(type);
+            std::string actual = name ? name : "";
+            if (name) il2cpp_free(name);
+            if (is_byref && is_byref(type) && !actual.empty() && actual.back() != '&')
+                actual.push_back('&');
+            return actual == expected;
+        };
+        if (split_method && method_get_flags && method_is_static(split_method) &&
+            method_get_return_type && method_get_param && method_get_param_count &&
+            method_get_param_count(split_method) == 4 &&
+            type_matches(method_get_return_type(split_method), "System.Boolean") &&
+            type_matches(method_get_param(split_method, 0), "System.String") &&
+            type_matches(method_get_param(split_method, 1), "System.String&") &&
+            type_matches(method_get_param(split_method, 2), "System.String&") &&
+            type_matches(method_get_param(split_method, 3), "System.Int32&")) {
+            install_il2cpp_method_hook_safe(story_manager_class, split_method,
+                    reinterpret_cast<void *>(replacement_marker_split),
+                    &g_original_marker_split, "StoryManager.TrySplitMarkerContent");
+        } else {
+            LT_LOGW("Story subtitle split signature unavailable; using subtitle fragments only");
+        }
+
         auto is_safe_pointer_or_scalar_arg0 = [&](const void *method) -> bool {
             if (method == nullptr || method_get_param_count == nullptr ||
                 method_get_param == nullptr || type_get_name == nullptr ||
@@ -13071,6 +13854,8 @@ bool report_il2cpp_resolver(const MappedElfResolver &resolver, bool query_domain
                     class_get_method_from_name(text_data_set_class, "get_NormalBattleResultHint", 0);
             g_text_data_set_get_ab_hint_info =
                     class_get_method_from_name(text_data_set_class, "get_AbBattleResultHint", 0);
+            g_text_data_set_get_introduce_character_info =
+                    class_get_method_from_name(text_data_set_class, "get_IntroduceCharacter", 0);
             hook_void_0_or_1_method(
                     text_data_set_class, "LoadLocal",
                     reinterpret_cast<void *>(replacement_text_data_set_load_local0),
@@ -13106,7 +13891,35 @@ bool report_il2cpp_resolver(const MappedElfResolver &resolver, bool query_domain
                         &g_original_text_data_set_get_ab_battle_hint,
                         "TextDataSet.get_AbBattleResultHint");
             }
+            if (g_text_data_set_get_introduce_character_info != nullptr) {
+                install_il2cpp_method_hook_safe(
+                        text_data_set_class, g_text_data_set_get_introduce_character_info,
+                        reinterpret_cast<void *>(replacement_text_data_set_get_introduce_character),
+                        &g_original_text_data_set_get_introduce_character,
+                        "TextDataSet.get_IntroduceCharacter");
+            }
         }
+        hook_void_0_or_1_method(
+                introduce_desc_class, "StartPrint",
+                reinterpret_cast<void *>(replacement_introduce_desc_start_print0),
+                &g_original_introduce_desc_start_print0,
+                reinterpret_cast<void *>(replacement_introduce_desc_start_print1),
+                &g_original_introduce_desc_start_print1,
+                "StoryIntroduceCharacterDescription.StartPrint");
+        hook_void_0_or_1_method(
+                introduce_effects_class, "PlayDescriptionText",
+                reinterpret_cast<void *>(replacement_introduce_effects_play_desc0),
+                &g_original_introduce_effects_play_desc0,
+                reinterpret_cast<void *>(replacement_introduce_effects_play_desc1),
+                &g_original_introduce_effects_play_desc1,
+                "StoryIntroduceCharacterEffects.PlayDescriptionText");
+        hook_void_0_or_1_method(
+                introduce_effects_class, "PlayIntroduceText",
+                reinterpret_cast<void *>(replacement_introduce_effects_play_intro0),
+                &g_original_introduce_effects_play_intro0,
+                reinterpret_cast<void *>(replacement_introduce_effects_play_intro1),
+                &g_original_introduce_effects_play_intro1,
+                "StoryIntroduceCharacterEffects.PlayIntroduceText");
         hook_void_0_or_1_method(
                 loading_scene_manager_class, "SetHintText",
                 reinterpret_cast<void *>(replacement_loading_set_hint_text0),
@@ -13457,131 +14270,140 @@ bool report_il2cpp_resolver(const MappedElfResolver &resolver, bool query_domain
                 field_get_value != nullptr && field_set_value != nullptr;
         if (acquisition_ready) {
             for (const AcquisitionTarget &target : acquisition_targets) {
-                void *iterator = nullptr;
-                const void *method = nullptr;
-                while (target.klass != nullptr &&
-                       (method = class_get_methods(target.klass, &iterator)) != nullptr) {
-                    const char *method_name = method_get_name(method);
-                    if (method_name == nullptr ||
-                        (strncmp(method_name, "Get", 3) != 0 &&
-                         strncmp(method_name, "get_", 4) != 0)) {
-                        continue;
-                    }
-                    char *return_name = type_get_name(method_get_return_type(method));
-                    bool returns_string = return_name != nullptr &&
-                            strcmp(return_name, "System.String") == 0;
-                    if (return_name != nullptr) il2cpp_free(return_name);
-                    uint32_t parameter_count = method_get_param_count(method);
-                    bool selected_formatter = parameter_count >= 1 && parameter_count <= 2;
-                    if (!returns_string || !selected_formatter) continue;
-                    std::string first_param_type;
-                    if (parameter_count >= 1) {
-                        char *first_param_name =
-                                type_get_name(method_get_param(method, 0));
-                        if (first_param_name != nullptr) {
-                            first_param_type = first_param_name;
-                            il2cpp_free(first_param_name);
+                const bool allow_zero_arg_getters =
+                        target.name == "TextData_IntroduceCharacter";
+                for (void *cur_klass = target.klass; cur_klass != nullptr;
+                     cur_klass = allow_zero_arg_getters ? class_get_parent(cur_klass) : nullptr) {
+                    const char *cur_name =
+                            class_get_name == nullptr ? nullptr : class_get_name(cur_klass);
+                    if (cur_name != nullptr && strcmp(cur_name, "Object") == 0) break;
+                    void *iterator = nullptr;
+                    const void *method = nullptr;
+                    while ((method = class_get_methods(cur_klass, &iterator)) != nullptr) {
+                        const char *method_name = method_get_name(method);
+                        if (method_name == nullptr ||
+                            (strncmp(method_name, "Get", 3) != 0 &&
+                             strncmp(method_name, "get_", 4) != 0)) {
+                            continue;
                         }
-                    }
-                    std::string battle_hint_table;
-                    bool battle_hint_id_method = false;
-                    if (battle_hint_table_name(target.name, &battle_hint_table)) {
-                        battle_hint_id_method = first_param_type == "System.Int32";
-                    }
-                    const bool keyword_text_id_method =
-                            keyword_text_formatter_class(target.name) &&
-                            strcmp(method_name, "GetText") == 0 &&
-                            parameter_count == 1 &&
-                            (first_param_type == "System.String" ||
-                             first_param_type == "System.Object[]");
-                    void *pointer = nullptr;
-                    memcpy(&pointer, method, sizeof(pointer));
-                    if (pointer == nullptr || acquisition_pointers.count(pointer) != 0 ||
-                        acquisition_counts[parameter_count] >= kAcquisitionSlots) {
-                        continue;
-                    }
-                    if (!has_inline_hook_space(target.klass, pointer)) {
-                        if (keyword_text_id_method) {
-                            if (keyword_text_getter_count >=
-                                kKeywordTextGetterSlots) {
-                                LT_LOGW("Text keyword GetText slot capacity full class=%s",
-                                        target.name.c_str());
-                            } else {
-                                const size_t keyword_slot =
-                                        keyword_text_getter_count;
-                                const bool slot_hooked =
-                                        install_method_info_hook(
-                                                method,
-                                                reinterpret_cast<void *>(
-                                                        kKeywordTextGetterReplacements[
-                                                                keyword_slot]),
-                                                &g_keyword_text_getters[
-                                                        keyword_slot]);
-                                LT_LOGI("Text keyword GetText slot install class=%s"
-                                        " method=%s param0=%s success=%d"
-                                        " slot=%zu original=%p",
-                                        target.name.c_str(), method_name,
-                                        first_param_type.c_str(), slot_hooked,
-                                        keyword_slot,
-                                        reinterpret_cast<void *>(
-                                                g_keyword_text_getters[
-                                                        keyword_slot]));
-                                if (slot_hooked &&
-                                    g_keyword_text_getters[keyword_slot] !=
-                                            nullptr) {
-                                    keyword_text_getter_count++;
-                                    g_keyword_text_getter_classes[keyword_slot] =
-                                            target.name;
-                                    g_keyword_text_getter_object_arrays[keyword_slot] =
-                                            first_param_type == "System.Object[]";
-                                    acquisition_pointers.insert(pointer);
-                                    continue;
-                                }
+                        char *return_name = type_get_name(method_get_return_type(method));
+                        bool returns_string = return_name != nullptr &&
+                                strcmp(return_name, "System.String") == 0;
+                        if (return_name != nullptr) il2cpp_free(return_name);
+                        uint32_t parameter_count = method_get_param_count(method);
+                        bool selected_formatter =
+                                (parameter_count >= 1 && parameter_count <= 2) ||
+                                (allow_zero_arg_getters && parameter_count == 0);
+                        if (!returns_string || !selected_formatter) continue;
+                        std::string first_param_type;
+                        if (parameter_count >= 1) {
+                            char *first_param_name =
+                                    type_get_name(method_get_param(method, 0));
+                            if (first_param_name != nullptr) {
+                                first_param_type = first_param_name;
+                                il2cpp_free(first_param_name);
                             }
                         }
-                        LT_LOGW("Skip unsafe adjacent text formatter class=%s method=%s"
-                                " argc=%u param0=%s pointer=%p",
-                                target.name.c_str(), method_name, parameter_count,
-                                first_param_type.c_str(), pointer);
-                        continue;
-                    }
-                    size_t slot = acquisition_counts[parameter_count];
-                    if (parameter_count == 0) {
-                        MSHookFunction(pointer,
-                                reinterpret_cast<void *>(kAcquisition0Replacements[slot]),
-                                reinterpret_cast<void **>(&g_acquisition0[slot]));
-                        if (g_acquisition0[slot] == nullptr) continue;
-                    } else if (parameter_count == 1) {
-                        MSHookFunction(pointer,
-                                reinterpret_cast<void *>(kAcquisition1Replacements[slot]),
-                                reinterpret_cast<void **>(&g_acquisition1[slot]));
-                        if (g_acquisition1[slot] == nullptr) continue;
-                    } else {
-                        MSHookFunction(pointer,
-                                reinterpret_cast<void *>(kAcquisition2Replacements[slot]),
-                                reinterpret_cast<void **>(&g_acquisition2[slot]));
-                        if (g_acquisition2[slot] == nullptr) continue;
-                    }
-                    if (battle_hint_id_method) {
-                        if (parameter_count == 1) {
-                            g_acquisition1_battle_hint_tables[slot] = battle_hint_table;
-                        } else {
-                            g_acquisition2_battle_hint_tables[slot] = battle_hint_table;
+                        std::string battle_hint_table;
+                        bool battle_hint_id_method = false;
+                        if (battle_hint_table_name(target.name, &battle_hint_table)) {
+                            battle_hint_id_method = first_param_type == "System.Int32";
                         }
-                    }
-                    if (target.name == "TextData_Lyrics") {
-                        if (parameter_count == 1) {
-                            g_acquisition1_is_lyrics[slot] = true;
-                        } else {
-                            g_acquisition2_is_lyrics[slot] = true;
+                        const bool keyword_text_id_method =
+                                keyword_text_formatter_class(target.name) &&
+                                strcmp(method_name, "GetText") == 0 &&
+                                parameter_count == 1 &&
+                                (first_param_type == "System.String" ||
+                                 first_param_type == "System.Object[]");
+                        void *pointer = nullptr;
+                        memcpy(&pointer, method, sizeof(pointer));
+                        if (pointer == nullptr || acquisition_pointers.count(pointer) != 0 ||
+                            acquisition_counts[parameter_count] >= kAcquisitionSlots) {
+                            continue;
                         }
+                        if (!has_inline_hook_space(cur_klass, pointer)) {
+                            if (keyword_text_id_method) {
+                                if (keyword_text_getter_count >=
+                                    kKeywordTextGetterSlots) {
+                                    LT_LOGW("Text keyword GetText slot capacity full class=%s",
+                                            target.name.c_str());
+                                } else {
+                                    const size_t keyword_slot =
+                                            keyword_text_getter_count;
+                                    const bool slot_hooked =
+                                            install_method_info_hook(
+                                                    method,
+                                                    reinterpret_cast<void *>(
+                                                            kKeywordTextGetterReplacements[
+                                                                    keyword_slot]),
+                                                    &g_keyword_text_getters[
+                                                            keyword_slot]);
+                                    LT_LOGI("Text keyword GetText slot install class=%s"
+                                            " method=%s param0=%s success=%d"
+                                            " slot=%zu original=%p",
+                                            target.name.c_str(), method_name,
+                                            first_param_type.c_str(), slot_hooked,
+                                            keyword_slot,
+                                            reinterpret_cast<void *>(
+                                                    g_keyword_text_getters[
+                                                            keyword_slot]));
+                                    if (slot_hooked &&
+                                        g_keyword_text_getters[keyword_slot] !=
+                                                nullptr) {
+                                        keyword_text_getter_count++;
+                                        g_keyword_text_getter_classes[keyword_slot] =
+                                                target.name;
+                                        g_keyword_text_getter_object_arrays[keyword_slot] =
+                                                first_param_type == "System.Object[]";
+                                        acquisition_pointers.insert(pointer);
+                                        continue;
+                                    }
+                                }
+                            }
+                            LT_LOGW("Skip unsafe adjacent text formatter class=%s method=%s"
+                                    " argc=%u param0=%s pointer=%p",
+                                    target.name.c_str(), method_name, parameter_count,
+                                    first_param_type.c_str(), pointer);
+                            continue;
+                        }
+                        size_t slot = acquisition_counts[parameter_count];
+                        if (parameter_count == 0) {
+                            MSHookFunction(pointer,
+                                    reinterpret_cast<void *>(kAcquisition0Replacements[slot]),
+                                    reinterpret_cast<void **>(&g_acquisition0[slot]));
+                            if (g_acquisition0[slot] == nullptr) continue;
+                        } else if (parameter_count == 1) {
+                            MSHookFunction(pointer,
+                                    reinterpret_cast<void *>(kAcquisition1Replacements[slot]),
+                                    reinterpret_cast<void **>(&g_acquisition1[slot]));
+                            if (g_acquisition1[slot] == nullptr) continue;
+                        } else {
+                            MSHookFunction(pointer,
+                                    reinterpret_cast<void *>(kAcquisition2Replacements[slot]),
+                                    reinterpret_cast<void **>(&g_acquisition2[slot]));
+                            if (g_acquisition2[slot] == nullptr) continue;
+                        }
+                        if (battle_hint_id_method) {
+                            if (parameter_count == 1) {
+                                g_acquisition1_battle_hint_tables[slot] = battle_hint_table;
+                            } else {
+                                g_acquisition2_battle_hint_tables[slot] = battle_hint_table;
+                            }
+                        }
+                        if (target.name == "TextData_Lyrics") {
+                            if (parameter_count == 1) {
+                                g_acquisition1_is_lyrics[slot] = true;
+                            } else {
+                                g_acquisition2_is_lyrics[slot] = true;
+                            }
+                        }
+                        acquisition_pointers.insert(pointer);
+                        acquisition_counts[parameter_count]++;
+                        LT_LOGI("Text acquisition hook class=%s method=%s argc=%u pointer=%p"
+                                " battleHint=%s",
+                                target.name.c_str(), method_name, parameter_count, pointer,
+                                battle_hint_id_method ? battle_hint_table.c_str() : "-");
                     }
-                    acquisition_pointers.insert(pointer);
-                    acquisition_counts[parameter_count]++;
-                    LT_LOGI("Text acquisition hook class=%s method=%s argc=%u pointer=%p"
-                            " battleHint=%s",
-                            target.name.c_str(), method_name, parameter_count, pointer,
-                            battle_hint_id_method ? battle_hint_table.c_str() : "-");
                 }
             }
         }
@@ -13751,6 +14573,7 @@ void configure_limbus_translation_runtime(const char *active_index_pointer) {
     g_terms.clear();
     g_fallback_index.clear();
     g_context_index.clear();
+    g_subtitle_index.clear();
     g_battle_hint_index.clear();
     g_keyword_alias_index.clear();
     g_keyword_name_index.clear();

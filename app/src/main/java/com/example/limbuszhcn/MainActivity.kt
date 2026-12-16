@@ -84,6 +84,7 @@ import com.example.limbuszhcn.container.CachedPatchMetadata
 import com.example.limbuszhcn.container.ContainerPatchInstaller
 import com.example.limbuszhcn.container.ContainerStatus
 import com.example.limbuszhcn.container.GameImportRequest
+import com.example.limbuszhcn.container.GraphicsCompatPolicy
 import com.example.limbuszhcn.container.LocalizeSnapshotExporter
 import com.example.limbuszhcn.container.MicrogContainerConfig
 import com.example.limbuszhcn.container.TranslationRedirectGate
@@ -265,6 +266,14 @@ class MainActivity : ComponentActivity() {
             }
             var autoCheckTranslationSourceEnabled by remember {
                 mutableStateOf(preferences.getBoolean(KEY_AUTO_CHECK_TRANSLATION_SOURCE, false))
+            }
+            var forceOpenGlEsEnabled by remember {
+                val saved = preferences.getBoolean(
+                    KEY_FORCE_OPENGL_ES,
+                    GraphicsCompatPolicy.isForceOpenGlEsEnabled(applicationContext)
+                )
+                runCatching { GraphicsCompatPolicy.setForceOpenGlEsEnabled(applicationContext, saved) }
+                mutableStateOf(saved)
             }
             var translationSourceCheckState by remember {
                 mutableStateOf<TranslationSourceCheckState>(TranslationSourceCheckState.Idle)
@@ -1055,6 +1064,24 @@ class MainActivity : ComponentActivity() {
                             }
                         } else {
                             message = "已关闭自动检查汉化源更新（仍可在「02 汉化」手动点击检查）"
+                        }
+                    },
+                    forceOpenGlEsEnabled = forceOpenGlEsEnabled,
+                    onToggleForceOpenGlEs = { enabled ->
+                        val updated = runCatching {
+                            GraphicsCompatPolicy.setForceOpenGlEsEnabled(applicationContext, enabled)
+                        }.getOrElse { error ->
+                            Log.w(TAG, "Failed to update force OpenGL ES flag", error)
+                            forceOpenGlEsEnabled
+                        }
+                        forceOpenGlEsEnabled = updated
+                        preferences.edit()
+                            .putBoolean(KEY_FORCE_OPENGL_ES, updated)
+                            .apply()
+                        message = if (updated) {
+                            "已开启图形兼容模式（强制 OpenGL ES），请重新启动游戏生效"
+                        } else {
+                            "已关闭图形兼容模式（恢复默认 Vulkan），重新启动游戏生效"
                         }
                     },
                     onOpenTranslationTab = {
@@ -2087,6 +2114,7 @@ class MainActivity : ComponentActivity() {
         private const val KEY_GITHUB_RELEASE_URL = "github_release_url"
         private const val KEY_TRANSLATION_ENABLED = "translation_enabled"
         private const val KEY_AUTO_CHECK_TRANSLATION_SOURCE = "auto_check_translation_source_updates"
+        private const val KEY_FORCE_OPENGL_ES = "force_opengl_es_compat"
         private const val KEY_LAST_TRANSLATION_SOURCE_CHECK_MS = "last_translation_source_auto_check_ms"
         private const val KEY_ACK_TRANSLATION_UPDATE_KEYS = "ack_translation_source_update_keys"
         private const val KEY_NOTIFICATION_PERMISSION_REQUESTED = "notification_permission_requested"

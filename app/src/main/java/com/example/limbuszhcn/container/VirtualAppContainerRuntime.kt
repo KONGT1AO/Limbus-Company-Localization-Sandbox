@@ -302,7 +302,9 @@ private class VirtualAppReflectionBridge(
             .getMethod("getLaunchIntent", String::class.java, Int::class.javaPrimitiveType)
             .invoke(core, packageName, 0) as? android.content.Intent
             ?: throw ContainerRuntimeUnavailableException("VirtualApp 未找到启动入口: $packageName")
-        Log.i(TAG, "VirtualApp launch intent=${intent.describeForLog()}")
+        val forceOpenGlEs = GraphicsCompatPolicy.isForceOpenGlEsEnabled(context)
+        GraphicsCompatPolicy.applyLaunchGraphicsCompat(intent, forceOpenGlEs)
+        Log.i(TAG, "VirtualApp launch intent=${intent.describeForLog()} forceOpenGlEs=$forceOpenGlEs")
         requireGameLaunchIntent(intent, packageName)
         startVirtualActivity(intent, packageName)
         val verified = waitForGameProcess(packageName, timeoutMillis = 2000L)

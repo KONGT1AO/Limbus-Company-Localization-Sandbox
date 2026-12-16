@@ -121,6 +121,8 @@ internal fun LimbusPeScreenRedesign(
     showTranslationUpdateBadge: Boolean = false,
     autoCheckTranslationSourceEnabled: Boolean = false,
     onToggleAutoCheckTranslationSource: (Boolean) -> Unit = {},
+    forceOpenGlEsEnabled: Boolean = false,
+    onToggleForceOpenGlEs: (Boolean) -> Unit = {},
     onOpenTranslationTab: () -> Unit = {},
     onCheckTranslationSourceUpdateClick: () -> Unit = {},
     incrementalPatchState: IncrementalPatchUiState = IncrementalPatchUiState.Idle,
@@ -233,6 +235,8 @@ internal fun LimbusPeScreenRedesign(
                     onScreenOrientationModeChange = onScreenOrientationModeChange,
                     autoCheckTranslationSourceEnabled = autoCheckTranslationSourceEnabled,
                     onToggleAutoCheckTranslationSource = onToggleAutoCheckTranslationSource,
+                    forceOpenGlEsEnabled = forceOpenGlEsEnabled,
+                    onToggleForceOpenGlEs = onToggleForceOpenGlEs,
                     launcherUpdateState = launcherUpdateState,
                     onCheckLauncherUpdateClick = onCheckLauncherUpdateClick,
                     onDownloadLauncherUpdateClick = onDownloadLauncherUpdateClick,
@@ -1670,6 +1674,8 @@ private fun SettingsPage(
     onScreenOrientationModeChange: (Int) -> Unit,
     autoCheckTranslationSourceEnabled: Boolean,
     onToggleAutoCheckTranslationSource: (Boolean) -> Unit,
+    forceOpenGlEsEnabled: Boolean,
+    onToggleForceOpenGlEs: (Boolean) -> Unit,
     launcherUpdateState: LauncherUpdateState,
     onCheckLauncherUpdateClick: () -> Unit,
     onDownloadLauncherUpdateClick: (LauncherUpdateRelease) -> Unit,
@@ -1949,6 +1955,43 @@ private fun SettingsPage(
                         Switch(
                             checked = autoCheckTranslationSourceEnabled,
                             onCheckedChange = onToggleAutoCheckTranslationSource,
+                            enabled = !busy
+                        )
+                    }
+                }
+
+                SectionCard(
+                    title = "图形兼容模式",
+                    badge = if (forceOpenGlEsEnabled) "OpenGL ES" else "默认 Vulkan"
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "强制使用 OpenGL ES 渲染",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (forceOpenGlEsEnabled) {
+                                    "已启用 OpenGL ES 3 兼容渲染，绕过 Adreno/Vulkan 驱动崩溃；切换后需重启游戏生效"
+                                } else {
+                                    "默认关闭（使用游戏原生 Vulkan）；仅在战斗或拉技能出现显卡驱动闪退时开启"
+                                },
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Switch(
+                            checked = forceOpenGlEsEnabled,
+                            onCheckedChange = onToggleForceOpenGlEs,
                             enabled = !busy
                         )
                     }
