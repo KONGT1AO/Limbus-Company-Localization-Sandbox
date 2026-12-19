@@ -1,5 +1,7 @@
 package com.example.limbuszhcn.container
 
+import com.example.limbuszhcn.TaskReporter
+
 import com.example.limbuszhcn.gamefs.GameStorage
 import com.example.limbuszhcn.gamefs.GameStorageInstaller
 import com.example.limbuszhcn.gamefs.PatchInstallSummary
@@ -148,8 +150,11 @@ class ContainerPatchInstaller(
         var candidateFiles = 0
         var availableFiles = 0
         val indexCompiler = TranslationIndexCompiler()
+        TaskReporter.stage("正在查找日文资源")
         val caseInsensitiveJp = buildCaseInsensitiveJapaneseLookup()
+        var processed = 0
         manifest.entries.forEach { entry ->
+            TaskReporter.files("正在匹配汉化索引", processed++, manifest.entries.size)
             val source = patchDirectory.resolve(entry.cachePath).toAbsolutePath().normalize()
             if (!source.isRegularFile() || !source.name.endsWith(".json", ignoreCase = true)) {
                 return@forEach
@@ -171,6 +176,8 @@ class ContainerPatchInstaller(
                 activeFiles += 1
             }
         }
+        TaskReporter.files("正在匹配汉化索引", processed, manifest.entries.size)
+        TaskReporter.stage("正在编译汉化索引")
         // The production path is runtime-only. Stale merged-file redirects must not survive an
         // upgrade from the earlier experiment.
         Files.deleteIfExists(activeRedirectFile())
@@ -188,6 +195,7 @@ class ContainerPatchInstaller(
         val previousIndexAvailable = activeIndexPointer().isRegularFile()
         val activated = resourcesReady && compiledIndex.uniqueEntries.isNotEmpty()
         if (activated) {
+            TaskReporter.stage("正在写入并激活索引")
             val activeIndex = TranslationIndexStore(indexRoot()).activate(compiledIndex)
             saveJapaneseResourcesFingerprint()
             runCatching {

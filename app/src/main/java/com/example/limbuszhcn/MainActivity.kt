@@ -60,6 +60,9 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -291,7 +294,9 @@ class MainActivity : ComponentActivity() {
             var latestIncrementalRelease by remember {
                 mutableStateOf<GitHubPackReleaseInfo?>(null)
             }
-            var busy by remember { mutableStateOf(false) }
+            var buttonTask by remember { mutableStateOf<ButtonTask?>(null) }
+            var showIndexRestartHint by remember { mutableStateOf(false) }
+            var taskProgress by remember { mutableStateOf<TaskProgress?>(null) }
             var busyMessage by remember { mutableStateOf("正在准备容器与汉化环境...") }
             var gameRunning by remember {
                 mutableStateOf(runCatching { containerRuntime.isGameRunning() }.getOrDefault(false))
@@ -389,6 +394,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            var updateCheckId by remember { mutableStateOf(0L) }
             fun checkLauncherUpdate(silent: Boolean) {
                 if (launcherUpdateState is LauncherUpdateState.Checking
                     || launcherUpdateState is LauncherUpdateState.Downloading
@@ -398,9 +404,11 @@ class MainActivity : ComponentActivity() {
                 if (!silent) {
                     launcherUpdateState = LauncherUpdateState.Checking
                 }
+                val checkId = ++updateCheckId
                 Thread {
                     val result = runCatching { launcherUpdateManager.fetchLatestRelease() }
                     runOnUiThread {
+                        if (checkId != updateCheckId || launcherUpdateState is LauncherUpdateState.Downloading) return@runOnUiThread
                         result.fold(
                             onSuccess = { release ->
                                 launcherUpdateManager.markAutoCheckCompleted()
@@ -678,13 +686,72 @@ class MainActivity : ComponentActivity() {
                 }.start()
             }
 
-            fun runTask(progressMessage: String = "正在处理，请稍候...", block: () -> String) {
-                busy = true
-                busyMessage = progressMessage
+            val completionClock = remember(buttonTask) { Animatable(0f) }
+            var resultHint by remember { mutableStateOf<String?>(null) }
+            LaunchedEffect(resultHint) {
+                if (resultHint != null) {
+                    kotlinx.coroutines.delay(2300L)
+                    resultHint = null
+                }
+            }
+            LaunchedEffect(buttonTask) {
+                val completed = buttonTask ?: return@LaunchedEffect
+                when (completed.outcome) {
+                    null -> return@LaunchedEffect
+                    TaskOutcome.Success -> {
+                        val duration = completed.motion.durationMs
+                        completionClock.animateTo(duration.toFloat(), tween(duration, easing = LinearEasing))
+                    }
+                    TaskOutcome.Failed -> kotlinx.coroutines.delay(1300L)
+                    TaskOutcome.Cancelled -> kotlinx.coroutines.delay(700L)
+                }
+                if (buttonTask == completed) buttonTask = null
+            }
+            LaunchedEffect(gameRunning, translationEnabled) {
+                if (!gameRunning || !translationEnabled) showIndexRestartHint = false
+            }
+
+            fun noteOnlineActivation(summary: PatchInstallSummary) {
+                if (summary.indexActivated) {
+                    runOnUiThread { showIndexRestartHint = gameRunning && translationEnabled }
+                }
+            }
+
+            fun startTask(kind: TaskKind, initial: String) {
+                resultHint = null
+                buttonTask = ButtonTask(kind, gameRunning, startedAtMs = SystemClock.elapsedRealtime())
+                taskProgress = null
+                busyMessage = initial
+            }
+
+            fun finishTask(result: Result<*>, summary: String) {
+                val task = buttonTask ?: return
+                val outcome = when {
+                    result.isSuccess -> TaskOutcome.Success
+                    result.exceptionOrNull() is java.util.concurrent.CancellationException -> TaskOutcome.Cancelled
+                    else -> TaskOutcome.Failed
+                }
+                if (result.isSuccess && (task.kind == TaskKind.Restart || task.kind == TaskKind.Launch)) {
+                    showIndexRestartHint = false
+                }
+                if (result.isSuccess) {
+                    resultHint = task.resultHint(summary, showIndexRestartHint && gameRunning && translationEnabled)
+                }
+                buttonTask = task.completed(outcome, SystemClock.elapsedRealtime())
+            }
+
+            fun runTask(progressMessage: String, kind: TaskKind = TaskKind.Other, block: () -> String) {
+                if (buttonTask != null) return
+                startTask(kind, progressMessage)
                 message = progressMessage
                 PersistentDiagnosticLog.info(TAG, "Task started stage=$progressMessage")
                 Thread {
-                    val result = runCatching(block).fold(
+                    val outcome = runCatching {
+                        TaskReporter.observe({ update ->
+                            runOnUiThread { taskProgress = update }
+                        }, block)
+                    }
+                    val result = outcome.fold(
                         onSuccess = { resultMessage ->
                             PersistentDiagnosticLog.info(
                                 TAG,
@@ -699,7 +766,7 @@ class MainActivity : ComponentActivity() {
                     )
                     syncUiSnapshots()
                     runOnUiThread {
-                        busy = false
+                        finishTask(outcome, result)
                         message = result
                     }
                 }.start()
@@ -798,8 +865,7 @@ class MainActivity : ComponentActivity() {
                     message = "已取消保存诊断包"
                     return@rememberLauncherForActivityResult
                 }
-                busy = true
-                busyMessage = "正在保存诊断包..."
+                startTask(TaskKind.Other, "正在保存诊断包...")
                 Thread {
                     val saveResult = runCatching {
                         contentResolver.openOutputStream(uri)?.use { output ->
@@ -808,7 +874,7 @@ class MainActivity : ComponentActivity() {
                     }
                     archive.delete()
                     runOnUiThread {
-                        busy = false
+                        finishTask(saveResult, "诊断日志包已保存")
                         message = saveResult.fold(
                             onSuccess = { "诊断日志包已保存" },
                             onFailure = { error -> error.userMessage() }
@@ -853,7 +919,9 @@ class MainActivity : ComponentActivity() {
 
             fun launchGameWithChecks(forceRestart: Boolean): String {
                 val startedAt = SystemClock.elapsedRealtime()
-                fun updateLaunchStage(stage: String) {
+                fun updateLaunchStage(step: Int, description: String) {
+                    TaskReporter.stage(description, step)
+                    val stage = "步骤 $step/4：$description"
                     val elapsedMillis = SystemClock.elapsedRealtime() - startedAt
                     PersistentDiagnosticLog.info(
                         TAG,
@@ -867,15 +935,15 @@ class MainActivity : ComponentActivity() {
 
                 var gameStopped = false
                 if (forceRestart && (gameRunning || containerStatus.gameImported)) {
-                    updateLaunchStage("步骤 1/4：停止当前游戏任务...")
+                    updateLaunchStage(1, "停止当前游戏任务...")
                     containerRuntime.stopGameForResourceTransfer()
                     gameStopped = true
                 }
-                updateLaunchStage("步骤 1/4：校验容器和正版游戏版本...")
+                updateLaunchStage(1, "校验容器和正版游戏版本...")
                 val prepared = prepareGame(forceSync = false)
                 val installer = createInstaller()
 
-                updateLaunchStage("步骤 2/4：检查 DropIn 汉化更新...")
+                updateLaunchStage(2, "检查 DropIn 汉化更新...")
                 val droppedIn = runCatching {
                     geminiImporter.scanAutoImportSources(applicationContext)
                 }.getOrNull()
@@ -885,18 +953,18 @@ class MainActivity : ComponentActivity() {
 
                 var patchNote = ""
                 if (!translationEnabled) {
-                    updateLaunchStage("步骤 3/4：检查汉化开关...")
+                    updateLaunchStage(3, "检查汉化开关...")
                     if (installer.activeInstallSummary() != null) {
                         installer.deactivateIndexOnly()
                         pendingGameRestartForNewIndex = true
                     }
                     patchNote = "纯净官方原版模式"
                 } else if (installer.latestCachedPatchMetadata() != null) {
-                    updateLaunchStage("步骤 3/4：检查汉化索引状态...")
+                    updateLaunchStage(3, "检查汉化索引状态...")
                     val needsRecompile =
                         droppedIn != null || installer.shouldRecompileForCurrentResources()
                     if (needsRecompile) {
-                        updateLaunchStage("步骤 4/4：更新汉化索引...")
+                        updateLaunchStage(3, "更新汉化索引...")
                         val summary = installer.refreshActiveRedirects()
                         if (summary.indexActivated) {
                             pendingGameRestartForNewIndex = true
@@ -911,7 +979,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 } else {
-                    updateLaunchStage("步骤 3/4：检查汉化包缓存...")
+                    updateLaunchStage(3, "检查汉化包缓存...")
                     patchNote = "尚未导入汉化包（将以原版启动）"
                 }
 
@@ -921,7 +989,7 @@ class MainActivity : ComponentActivity() {
                     gameStopped = true
                 }
 
-                updateLaunchStage("正在启动《边狱公司》...")
+                updateLaunchStage(4, "正在启动《边狱公司》...")
                 suppressPendingIconApplyOnNextStop = true
                 try {
                     containerRuntime.launchGame()
@@ -936,8 +1004,7 @@ class MainActivity : ComponentActivity() {
             fun runResourceTransfer(uri: Uri, exporting: Boolean) {
                 val cancellation = AtomicBoolean(false)
                 resourceCancellation = cancellation
-                busy = true
-                busyMessage = if (exporting) "正在准备迁出容器游戏资源" else "正在准备迁入容器游戏资源"
+                startTask(TaskKind.Transfer, if (exporting) "正在准备迁出容器游戏资源" else "正在准备迁入容器游戏资源")
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 Thread {
                     PersistentDiagnosticLog.info(
@@ -963,10 +1030,11 @@ class MainActivity : ComponentActivity() {
                             cancelled = cancellation::get,
                             progress = { update ->
                                 runOnUiThread {
-                                    busyMessage = if (update.phase == "正在合并资源") {
-                                        "${update.phase}：${update.bytes}/${update.total} 个文件"
-                                    } else {
-                                        "${update.phase}：${update.bytes / (1024 * 1024)} / ${update.total / (1024 * 1024)} MiB"
+                                    if (!cancellation.get()) {
+                                        taskProgress = TaskProgress(
+                                            update.phase, update.bytes, update.total,
+                                            if (update.phase == "正在合并资源") "个文件" else "B"
+                                        )
                                     }
                                 }
                             }
@@ -1010,7 +1078,6 @@ class MainActivity : ComponentActivity() {
                     syncUiSnapshots()
                     runOnUiThread {
                         resourceCancellation = null
-                        busy = false
                         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                         message = result.fold(
                             onSuccess = { summary ->
@@ -1019,6 +1086,7 @@ class MainActivity : ComponentActivity() {
                             },
                             onFailure = { error -> error.userMessage() }
                         )
+                        finishTask(result, message)
                     }
                 }.start()
             }
@@ -1094,8 +1162,11 @@ class MainActivity : ComponentActivity() {
                         )
                     },
                     incrementalPatchState = incrementalPatchState,
-                    busy = busy,
-                    busyMessage = busyMessage,
+                    buttonTask = buttonTask,
+                    showIndexRestartHint = showIndexRestartHint,
+                    completionMillis = { completionClock.value },
+                    resultHint = resultHint,
+                    taskProgress = { taskProgress ?: TaskProgress(busyMessage) },
                     gameRunning = gameRunning,
                     message = message,
                     hasDropInAccess = hasDropInAccess,
@@ -1103,7 +1174,11 @@ class MainActivity : ComponentActivity() {
                         message = openAllFilesAccessSettings()
                     },
                     onCancelTask = resourceCancellation?.let { flag ->
-                        { flag.set(true); busyMessage = "正在取消资源迁移..." }
+                        {
+                            flag.set(true)
+                            taskProgress = null
+                            busyMessage = "正在取消资源迁移..."
+                        }
                     },
                     onToggleTranslationEnabled = { enabled ->
                         translationEnabled = enabled
@@ -1201,13 +1276,13 @@ class MainActivity : ComponentActivity() {
                                 }
                             }.start()
                         } else {
-                            runTask("正在校验沙箱环境、microG 与汉化索引...") {
+                            runTask("正在校验沙箱环境、microG 与汉化索引...", TaskKind.Launch) {
                                 launchGameWithChecks(forceRestart = false)
                             }
                         }
                     },
                     onRestartGameClick = {
-                        runTask("正在重新启动并校验游戏环境...") {
+                        runTask("正在重新启动并校验游戏环境...", TaskKind.Restart) {
                             launchGameWithChecks(forceRestart = true)
                         }
                     },
@@ -1308,7 +1383,7 @@ class MainActivity : ComponentActivity() {
                     onPullFromGithubClick = {
                         val source = selectedTranslationSource
                         acknowledgeTranslationUpdateKeys(pendingTranslationReminderKeys)
-                        runTask("正在从「${source.name}」下载并更新全量汉化...") {
+                        runTask("正在从「${source.name}」下载并更新全量汉化...", TaskKind.Full) {
                             val installer = createInstaller()
                             val resultMsg = if (source.kind == TranslationSourceKind.ZERO_ASSOCIATION) {
                                 require(readContainerStatus().gameImported) { "请先点击一次启动或同步正版游戏以初始化容器" }
@@ -1317,6 +1392,7 @@ class MainActivity : ComponentActivity() {
                                     downloadDirectory = dropInDir.toPath()
                                 )
                                 pendingGameRestartForNewIndex = true
+                                noteOnlineActivation(summary)
                                 installResultMessage(summary, source.name)
                             } else {
                                 val release = multiSourceGitHubClient.fetchLatestPackRelease(
@@ -1339,6 +1415,7 @@ class MainActivity : ComponentActivity() {
                                         imported.extraction.outputDirectory,
                                         imported.extraction.manifest
                                     )
+                                    noteOnlineActivation(summary)
                                     installResultMessage(summary, "${source.name} 全量")
                                 } else {
                                     "已从「${source.name}」下载全量汉化 v${imported.version}（开启汉化开关后生效）"
@@ -1362,7 +1439,7 @@ class MainActivity : ComponentActivity() {
                         checkMeowphistoIncrementalPatch(silent = false)
                     },
                     onApplyIncrementalPatchClick = { release ->
-                        runTask("正在下载并叠加 MEOWPHISTO 增量补丁 ${release.tagName}...") {
+                        runTask("正在下载并叠加 MEOWPHISTO 增量补丁 ${release.tagName}...", TaskKind.Incremental) {
                             val installer = createInstaller()
                             val basePatchDir = installer.resolveActivePatchDirectory()
                                 ?: throw IllegalStateException("请先导入任意全量汉化底包后再叠加增量更新")
@@ -1384,6 +1461,7 @@ class MainActivity : ComponentActivity() {
                                     merged.extraction.outputDirectory,
                                     merged.extraction.manifest
                                 )
+                                noteOnlineActivation(summary)
                                 localImportResultMessage(merged, summary)
                             } else {
                                 "已叠加 MEOWPHISTO 增量补丁（${merged.mergedJsonCount} 个文件，版本更新至 v${merged.version}；开启汉化开关后生效）"
@@ -1440,8 +1518,7 @@ class MainActivity : ComponentActivity() {
                         )
                     },
                     onExportDebugLogs = {
-                        busy = true
-                        busyMessage = "正在打包脱敏诊断日志..."
+                        startTask(TaskKind.Other, "正在打包脱敏诊断日志...")
                         message = busyMessage
                         Thread {
                             val result = runCatching {
@@ -1451,7 +1528,7 @@ class MainActivity : ComponentActivity() {
                                 )
                             }
                             runOnUiThread {
-                                busy = false
+                                if (result.isSuccess) buttonTask = null else finishTask(result, "")
                                 result.fold(
                                     onSuccess = { archive ->
                                         pendingDiagnosticArchive = archive
@@ -1482,7 +1559,8 @@ class MainActivity : ComponentActivity() {
                         launcherUpdateState = LauncherUpdateState.Downloading(
                             release = release,
                             downloadedBytes = 0L,
-                            totalBytes = release.sizeBytes ?: -1L
+                            totalBytes = release.downloadBytes ?: -1L,
+                            phase = if (release.delta != null) "正在准备增量更新" else "正在准备完整更新"
                         )
                         Thread {
                             val result = runCatching {
@@ -1490,13 +1568,14 @@ class MainActivity : ComponentActivity() {
                                     release = release,
                                     currentVersionCode = BuildConfig.VERSION_CODE.toLong(),
                                     cancelled = cancelFlag
-                                ) { downloaded, total ->
+                                ) { phase, downloaded, total ->
                                     runOnUiThread {
                                         if (!cancelFlag.get()) {
                                             launcherUpdateState = LauncherUpdateState.Downloading(
                                                 release = release,
                                                 downloadedBytes = downloaded,
-                                                totalBytes = total
+                                                totalBytes = total,
+                                                phase = phase
                                             )
                                         }
                                     }
@@ -1506,8 +1585,12 @@ class MainActivity : ComponentActivity() {
                                 updateDownloadCancel = null
                                 result.fold(
                                     onSuccess = { apkFile ->
-                                        launcherUpdateState = LauncherUpdateState.ReadyToInstall(release, apkFile)
-                                        launchApkInstall(apkFile)
+                                        if (cancelFlag.get()) {
+                                            launcherUpdateState = LauncherUpdateState.Available(release)
+                                        } else {
+                                            launcherUpdateState = LauncherUpdateState.ReadyToInstall(release, apkFile)
+                                            launchApkInstall(apkFile)
+                                        }
                                     },
                                     onFailure = { error ->
                                         if (error is LauncherSelfUpdateManager.CancelledDownloadException) {
@@ -1544,7 +1627,7 @@ class MainActivity : ComponentActivity() {
                     }
                 )
 
-                if (showPackSelectionDialog) {
+                MotionDialog(Unit.takeIf { showPackSelectionDialog }) { _, motion ->
                     val packCardShape = CutCornerShape(
                         topStart = 0.dp,
                         topEnd = 8.dp,
@@ -1552,6 +1635,7 @@ class MainActivity : ComponentActivity() {
                         bottomStart = 8.dp
                     )
                     AlertDialog(
+                        modifier = motion,
                         onDismissRequest = {
                             showPackSelectionDialog = false
                             isPackManageMode = false
@@ -1585,7 +1669,7 @@ class MainActivity : ComponentActivity() {
                                         1.dp,
                                         if (isPackManageMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
                                     ),
-                                    modifier = Modifier.clickable {
+                                    modifier = Modifier.clickable(enabled = buttonTask == null) {
                                         isPackManageMode = !isPackManageMode
                                     }
                                 ) {
@@ -1637,7 +1721,7 @@ class MainActivity : ComponentActivity() {
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = MaterialTheme.colorScheme.onSurface
                                             )
-                                            Button(
+                                            MotionButton(
                                                 onClick = { message = openAllFilesAccessSettings() },
                                                 modifier = Modifier.fillMaxWidth()
                                             ) {
@@ -1674,7 +1758,7 @@ class MainActivity : ComponentActivity() {
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .defaultMinSize(minHeight = 64.dp)
-                                                .clickable {
+                                                .clickable(enabled = buttonTask == null) {
                                                     if (isPackManageMode) {
                                                         candidateToDelete = candidate
                                                     } else {
@@ -1806,7 +1890,7 @@ class MainActivity : ComponentActivity() {
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .defaultMinSize(minHeight = 64.dp)
-                                                .clickable {
+                                                .clickable(enabled = buttonTask == null) {
                                                     if (isPackManageMode) {
                                                         packToDelete = patch
                                                     } else if (!patch.isActive) {
@@ -1927,7 +2011,7 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         confirmButton = {
-                            TextButton(onClick = {
+                            MotionTextButton(onClick = {
                                 showPackSelectionDialog = false
                                 isPackManageMode = false
                             }) {
@@ -1937,9 +2021,9 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                val targetPack = packToDelete
-                if (targetPack != null) {
+                MotionDialog(packToDelete) { targetPack, motion ->
                     AlertDialog(
+                        modifier = motion,
                         onDismissRequest = { packToDelete = null },
                         title = {
                             Text(
@@ -1959,7 +2043,7 @@ class MainActivity : ComponentActivity() {
                             )
                         },
                         confirmButton = {
-                            Button(
+                            MotionButton(
                                 onClick = {
                                     val toDel = targetPack
                                     packToDelete = null
@@ -1988,16 +2072,16 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         dismissButton = {
-                            TextButton(onClick = { packToDelete = null }) {
+                            MotionTextButton(onClick = { packToDelete = null }) {
                                 Text("取消")
                             }
                         }
                     )
                 }
 
-                val targetCandidate = candidateToDelete
-                if (targetCandidate != null) {
+                MotionDialog(candidateToDelete) { targetCandidate, motion ->
                     AlertDialog(
+                        modifier = motion,
                         onDismissRequest = { candidateToDelete = null },
                         title = {
                             Text(
@@ -2012,7 +2096,7 @@ class MainActivity : ComponentActivity() {
                             )
                         },
                         confirmButton = {
-                            Button(
+                            MotionButton(
                                 onClick = {
                                     val toDel = targetCandidate
                                     candidateToDelete = null
@@ -2035,7 +2119,7 @@ class MainActivity : ComponentActivity() {
                             }
                         },
                         dismissButton = {
-                            TextButton(onClick = { candidateToDelete = null }) {
+                            MotionTextButton(onClick = { candidateToDelete = null }) {
                                 Text("取消")
                             }
                         }
@@ -2740,8 +2824,8 @@ private fun LimbusPeScreenPreview() {
                 isIgnoringBatteryOptimizations = true,
                 warnings = emptyList()
             ),
-            busy = false,
-            busyMessage = "",
+            buttonTask = null,
+            showIndexRestartHint = false,
             gameRunning = false,
             message = "沙箱环境与汉化索引已就绪",
             onCancelTask = null,

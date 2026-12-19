@@ -52,6 +52,23 @@ class LauncherSelfUpdatePolicyTest {
         assertEquals("v1.0.11#278", release.updateKey)
     }
 
+    @Test fun manifestIsOptionalAndRestrictedToCurrentTag() {
+        val json = org.json.JSONObject(sampleApiJson())
+        assertFalse(LauncherSelfUpdatePolicy.parseApiRelease(json.toString()).hasManifest)
+        val assets = json.getJSONArray("assets")
+        val url = assets.getJSONObject(0).getString("browser_download_url").substringBeforeLast('/')
+        val extra = org.json.JSONObject().put("name", "update-manifest.json")
+            .put("browser_download_url", "$url/update-manifest.json")
+        assets.put(extra)
+        assertTrue(LauncherSelfUpdatePolicy.parseApiRelease(json.toString()).hasManifest)
+        extra.put("browser_download_url", "https://example.org/update-manifest.json")
+        assertFalse(LauncherSelfUpdatePolicy.parseApiRelease(json.toString()).hasManifest)
+        val path = url.removePrefix("https://github.com")
+        val page = """<a href="$path/LimbusLocalizer-v1.0.11-arm64-v8a.apk">apk</a>
+            <a href="$path/update-manifest.json">json</a>"""
+        assertTrue(LauncherSelfUpdatePolicy.parseReleasePageFallback("v1.0.11", "", page).hasManifest)
+    }
+
     @Test(expected = IllegalArgumentException::class)
     fun parseApiRelease_rejectsPrerelease() {
         LauncherSelfUpdatePolicy.parseApiRelease(sampleApiJson(prerelease = true))

@@ -10,9 +10,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.example.limbuszhcn.PersistentDiagnosticLog
-import java.io.BufferedInputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URI
@@ -28,7 +26,8 @@ internal sealed class LauncherUpdateState {
     data class Downloading(
         val release: LauncherUpdateRelease,
         val downloadedBytes: Long,
-        val totalBytes: Long
+        val totalBytes: Long,
+        val phase: String = "正在下载完整安装包"
     ) : LauncherUpdateState()
 
     data class ReadyToInstall(
@@ -68,11 +67,12 @@ internal class LauncherSelfUpdateManager(
     }
 
     /** 清理已安装或过期的临时缓存安装包，避免占用存储。 */
+    @Synchronized
     fun cleanupStaleUpdates(currentVersionCode: Long) {
         val dir = File(context.cacheDir, CACHE_DIR_NAME)
         if (!dir.isDirectory) return
         dir.listFiles()?.forEach { file ->
-            if (file.name.endsWith(".part")) {
+            if (file.name.endsWith(".part") || file.name == STAGE) {
                 file.delete()
                 return@forEach
             }
@@ -90,6 +90,25 @@ internal class LauncherSelfUpdateManager(
      * 检查官方仓库正式版更新；API 遭遇限流时自动回退解析 Releases 官方页面。
      */
     fun fetchLatestRelease(): LauncherUpdateRelease {
+        val release = fetchOfficialRelease()
+        val current = com.example.limbuszhcn.BuildConfig.VERSION_CODE.toLong()
+        if (!release.hasManifest || release.sha256 == null ||
+            (release.versionCodeHint ?: Long.MAX_VALUE) <= current) return release
+        return try {
+            val url = release.assetUrl.substringBeforeLast('/') + "/" + LauncherDelta.MANIFEST
+            val bytes = java.io.ByteArrayOutputStream()
+            withAsset(url) { input, _ ->
+                copyLimited(input, bytes, LauncherDelta.MAX_MANIFEST.toLong(), {}, {})
+            }
+            val delta = LauncherDelta.select(release, current, bytes.toString("UTF-8")) ?: return release
+            release.copy(delta = delta, versionCodeHint = delta.to, sizeBytes = delta.targetSize)
+        } catch (error: Exception) {
+            PersistentDiagnosticLog.warn(TAG, "Delta manifest unavailable, using full APK", error)
+            release
+        }
+    }
+
+    private fun fetchOfficialRelease(): LauncherUpdateRelease {
         val apiResponse = runCatching {
             fetchText(
                 url = LauncherSelfUpdatePolicy.RELEASE_API_URL,
@@ -140,107 +159,131 @@ internal class LauncherSelfUpdateManager(
     /**
      * 应用内流式下载安装包并执行四重校验（大小、SHA-256、包名与版本号、同签名证书一致）。
      */
+    @Synchronized
     fun downloadAndVerify(
         release: LauncherUpdateRelease,
         currentVersionCode: Long,
         cancelled: AtomicBoolean,
-        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
+        onProgress: (String, Long, Long) -> Unit
     ): File {
         val dir = updateCacheDir
         val finalFile = File(dir, release.assetName)
-        if (finalFile.isFile) {
-            val reused = runCatching {
-                verifyDownloadedApk(finalFile, release, currentVersionCode)
-                finalFile
-            }.getOrNull()
-            if (reused != null) {
-                return reused
-            }
-            finalFile.delete()
+        val part = File(dir, STAGE)
+        val patch = File(dir, "incoming.delta.part")
+        fun check() {
+            if (cancelled.get()) throw CancelledDownloadException()
         }
-
-        val partFile = File(dir, "${release.assetName}.part")
-        partFile.delete()
-
-        val conn = openConnectionFollowingRedirects(
-            initialUrl = release.assetUrl,
-            accept = "application/octet-stream",
-            allowRedirect = LauncherSelfUpdatePolicy::allowsAssetRedirect
-        )
+        var lastPhase = ""
+        var lastUpdate = 0L
+        fun report(phase: String, done: Long = 0, total: Long = -1) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (phase != lastPhase || done == total || now - lastUpdate >= 120) {
+                onProgress(phase, done, total)
+                lastPhase = phase
+                lastUpdate = now
+            }
+        }
+        fun verify(file: File) {
+            report("正在校验完整安装包与签名")
+            verifyDownloadedApk(file, release, currentVersionCode, ::check)
+            check()
+        }
+        if (finalFile.isFile) {
+            try {
+                verify(finalFile)
+                return finalFile
+            } catch (error: Exception) {
+                check()
+                finalFile.delete()
+            }
+        }
+        fun space(required: Long) {
+            if (dir.usableSpace < required + 8L * 1024 * 1024) throw IOException("可用空间不足，请清理后重试")
+        }
+        part.delete()
+        patch.delete()
         try {
-            val code = conn.responseCode
-            if (code != HttpURLConnection.HTTP_OK) {
-                throw IOException("下载安装包失败（HTTP $code）")
-            }
-            val headerLength = conn.contentLengthLong.takeIf { it > 0L }
-            val expectedTotal = release.sizeBytes ?: headerLength ?: -1L
-            if (expectedTotal > LauncherSelfUpdatePolicy.MAX_APK_BYTES) {
-                throw IOException("远端安装包体积超出安全限制")
-            }
-
-            val digest = MessageDigest.getInstance("SHA-256")
-            var downloaded = 0L
-            var lastNotifyMs = 0L
-            BufferedInputStream(conn.inputStream).use { input ->
-                FileOutputStream(partFile).use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        if (cancelled.get()) {
-                            throw CancelledDownloadException()
-                        }
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        if (read == 0) continue
-                        downloaded += read
-                        if (downloaded > LauncherSelfUpdatePolicy.MAX_APK_BYTES) {
-                            throw IOException("下载内容超出安全体积上限")
-                        }
-                        output.write(buffer, 0, read)
-                        digest.update(buffer, 0, read)
-                        val now = System.currentTimeMillis()
-                        if (now - lastNotifyMs >= 120L || (expectedTotal > 0 && downloaded >= expectedTotal)) {
-                            lastNotifyMs = now
-                            onProgress(downloaded, expectedTotal)
+            withFullFallback(release.delta, ::check, incremental = { delta ->
+                require(delta.from == currentVersionCode && delta.to == release.versionCodeHint)
+                require(delta.targetSha == release.sha256 && delta.targetSize == release.sizeBytes)
+                val base = File(context.applicationInfo.sourceDir)
+                report("正在校验当前版本")
+                delta.checkBase(base, ::check)
+                space(delta.size + delta.targetSize)
+                val patchUrl = release.assetUrl.substringBeforeLast('/') + "/" + delta.name
+                report("正在下载增量包", 0, delta.size)
+                withAsset(patchUrl) { input, length ->
+                    require(length <= 0 || length == delta.size)
+                    patch.outputStream().buffered().use { output ->
+                        copyLimited(input, output, delta.size, ::check) {
+                            report("正在下载增量包", it, delta.size)
                         }
                     }
-                    output.flush()
                 }
-            }
-
-            if (downloaded <= 0L) {
-                throw IOException("下载的安装包为空")
-            }
-            if (release.sizeBytes != null && downloaded != release.sizeBytes) {
-                throw IOException("安装包大小校验失败（期望 ${release.sizeBytes} 字节，实际 $downloaded 字节）")
-            }
-            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-            if (!release.sha256.isNullOrBlank() && !actualSha.equals(release.sha256, ignoreCase = true)) {
-                throw IOException("安装包 SHA-256 校验失败，已自动丢弃")
-            }
-
-            verifyApkPackageAndSignature(partFile, currentVersionCode)
-
-            // 清理其它旧缓存 APK 并原子落盘
-            dir.listFiles()?.forEach { existing ->
-                if (existing != partFile && existing.name.endsWith(".apk", ignoreCase = true)) {
-                    existing.delete()
+                report("正在校验增量包")
+                delta.apply(base, patch, part, ::check) { written ->
+                    report("正在合成安装包", written, delta.targetSize)
                 }
-            }
-            if (finalFile.exists()) finalFile.delete()
-            if (!partFile.renameTo(finalFile)) {
-                partFile.copyTo(finalFile, overwrite = true)
-                partFile.delete()
-            }
-            PersistentDiagnosticLog.info(
-                TAG,
-                "Verified launcher update apk=${finalFile.name} size=$downloaded sha256=$actualSha"
-            )
+                verify(part)
+                PersistentDiagnosticLog.info(TAG, "Delta verified ${delta.from}->${delta.to} bytes=${delta.size} sha256=${delta.targetSha}")
+            }, fallback = { error ->
+                if (error != null) {
+                    PersistentDiagnosticLog.warn(TAG, "Delta rejected, downloading full APK", error)
+                }
+                patch.delete()
+                part.delete()
+                check()
+                val phase = if (error == null) "正在下载完整安装包" else "增量不可用，正在下载完整包"
+                report(phase, 0, release.sizeBytes ?: -1)
+                withAsset(release.assetUrl) { input, length ->
+                    val expected = release.sizeBytes ?: length
+                    if (expected > 0) space(expected)
+                    part.outputStream().buffered().use { output ->
+                        val limit = if (expected > 0) expected else LauncherSelfUpdatePolicy.MAX_APK_BYTES
+                        val n = copyLimited(input, output, limit, ::check) { report(phase, it, expected) }
+                        if (expected > 0 && n != expected) throw IOException("完整安装包大小不匹配")
+                    }
+                }
+                verify(part)
+            })
+            check()
+            if (!part.renameTo(finalFile)) throw IOException("无法保存已校验的安装包")
+            dir.listFiles()?.filter { it != finalFile && it.name.endsWith(".apk") }?.forEach { it.delete() }
+            PersistentDiagnosticLog.info(TAG, "Verified launcher update apk=${finalFile.name} size=${finalFile.length()}")
             return finalFile
-        } catch (error: Throwable) {
-            partFile.delete()
-            throw error
+        } finally {
+            part.delete()
+            patch.delete()
+        }
+    }
+
+    private fun withAsset(url: String, read: (java.io.InputStream, Long) -> Unit) {
+        val conn = openConnectionFollowingRedirects(
+            url, "application/octet-stream", LauncherSelfUpdatePolicy::allowsAssetRedirect
+        )
+        try {
+            if (conn.responseCode != HttpURLConnection.HTTP_OK) throw IOException("更新下载失败（HTTP ${conn.responseCode}）")
+            conn.inputStream.buffered().use { read(it, conn.contentLengthLong) }
         } finally {
             conn.disconnect()
+        }
+    }
+
+    private fun copyLimited(
+        input: java.io.InputStream, output: java.io.OutputStream, limit: Long,
+        check: () -> Unit, progress: (Long) -> Unit
+    ): Long {
+        require(limit in 1..LauncherSelfUpdatePolicy.MAX_APK_BYTES)
+        var total = 0L
+        val buffer = ByteArray(65536)
+        while (true) {
+            check()
+            val n = input.read(buffer)
+            if (n < 0) return total
+            total += n
+            if (total > limit) throw IOException("下载内容超出预期大小")
+            output.write(buffer, 0, n)
+            progress(total)
         }
     }
 
@@ -268,31 +311,15 @@ internal class LauncherSelfUpdateManager(
     private fun verifyDownloadedApk(
         apkFile: File,
         release: LauncherUpdateRelease,
-        currentVersionCode: Long
+        currentVersionCode: Long,
+        check: () -> Unit
     ) {
         val size = apkFile.length()
-        if (size <= 0L || (release.sizeBytes != null && size != release.sizeBytes)) {
-            throw IOException("缓存安装包大小不匹配")
+        if (size <= 0 || size > LauncherSelfUpdatePolicy.MAX_APK_BYTES ||
+            (release.sizeBytes != null && size != release.sizeBytes)) throw IOException("安装包大小不匹配")
+        if (release.sha256 != null && !LauncherDelta.digest(apkFile, check).equals(release.sha256, true)) {
+            throw IOException("安装包 SHA-256 校验失败")
         }
-        if (!release.sha256.isNullOrBlank()) {
-            val digest = MessageDigest.getInstance("SHA-256")
-            apkFile.inputStream().use { input ->
-                val buf = ByteArray(64 * 1024)
-                while (true) {
-                    val n = input.read(buf)
-                    if (n <= 0) break
-                    digest.update(buf, 0, n)
-                }
-            }
-            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-            if (!actualSha.equals(release.sha256, ignoreCase = true)) {
-                throw IOException("缓存安装包 SHA-256 不匹配")
-            }
-        }
-        verifyApkPackageAndSignature(apkFile, currentVersionCode)
-    }
-
-    private fun verifyApkPackageAndSignature(apkFile: File, currentVersionCode: Long) {
         val archiveInfo = readArchiveInfo(apkFile)
             ?: throw IOException("无法解析下载的安装包，文件可能已损坏")
         if (archiveInfo.packageName != LauncherSelfUpdatePolicy.EXPECTED_PACKAGE_NAME
@@ -303,6 +330,9 @@ internal class LauncherSelfUpdateManager(
         val archiveVersionCode = extractVersionCode(archiveInfo)
         if (archiveVersionCode <= currentVersionCode) {
             throw IOException("下载的安装包版本号（$archiveVersionCode）不高于当前版本（$currentVersionCode）")
+        }
+        if (release.delta != null && archiveVersionCode != release.delta.to) {
+            throw IOException("安装包版本与增量清单不匹配")
         }
         val installedDigests = readInstalledSigningDigests()
         val archiveDigests = extractSigningDigests(archiveInfo)
@@ -423,6 +453,7 @@ internal class LauncherSelfUpdateManager(
 
     companion object {
         private const val TAG = "LauncherSelfUpdate"
+        private const val STAGE = "incoming.part.apk"
         private const val CACHE_DIR_NAME = "launcher_updates"
         private const val KEY_ACKNOWLEDGED_UPDATE = "launcher_update_acknowledged_key"
         private const val KEY_LAST_AUTO_CHECK_MS = "launcher_update_last_auto_check_ms"

@@ -1,5 +1,7 @@
 package com.example.limbuszhcn.update
 
+import com.example.limbuszhcn.TaskReporter
+
 import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry
 import org.apache.commons.compress.archivers.sevenz.SevenZFile
 import org.apache.commons.compress.archivers.sevenz.SevenZMethod
@@ -24,6 +26,7 @@ class TranslationArchiveExtractor(
         require(request.archive.isRegularFile()) { "Archive does not exist: ${request.archive}" }
         request.cacheRoot.createDirectories()
 
+        TaskReporter.stage("正在校验汉化包")
         val archiveSha256 = sha256(request.archive)
         if (request.expectedSha256 != null && archiveSha256 != request.expectedSha256) {
             throw ArchiveValidationException(
@@ -47,6 +50,8 @@ class TranslationArchiveExtractor(
             val archiveFile = request.archive.toFile()
             if (isZipFile(archiveFile)) {
                 java.util.zip.ZipFile(archiveFile).use { zip ->
+                    var processed = 0
+                    TaskReporter.files("正在解压汉化文件", 0, zip.size())
                     val enumEntries = zip.entries()
                     val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
                     while (enumEntries.hasMoreElements()) {
@@ -87,9 +92,11 @@ class TranslationArchiveExtractor(
                                 }
                             }
                         }
+                        TaskReporter.files("正在解压汉化文件", ++processed, zip.size())
                     }
                 }
             } else {
+                TaskReporter.files("正在解压汉化文件", 0)
                 SevenZFile(archiveFile).use { archive ->
                     var entry = archive.nextEntry
                     val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
@@ -128,6 +135,7 @@ class TranslationArchiveExtractor(
                                 }
                             }
                         }
+                        TaskReporter.files("正在解压汉化文件", archiveFileCount)
                         entry = archive.nextEntry
                     }
                 }
@@ -140,6 +148,7 @@ class TranslationArchiveExtractor(
                 throw ArchiveValidationException("Archive contains no patchable JSON files")
             }
 
+            TaskReporter.stage("正在写入汉化清单")
             val manifest = PatchManifest(
                 requestedVersion = request.version,
                 archiveVersion = versionFromArchive,

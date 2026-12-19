@@ -15,8 +15,12 @@ internal data class LauncherUpdateRelease(
     val assetUrl: String,
     val sizeBytes: Long?,
     val sha256: String?,
-    val releaseNotesSummary: String
+    val releaseNotesSummary: String,
+    val hasManifest: Boolean = false,
+    val delta: LauncherDelta? = null
 ) {
+    val downloadBytes get() = delta?.size ?: sizeBytes
+
     /** 用于“看过即消”的唯一提醒键，确保用户忽略后不会对同一版本反复亮红点。 */
     val updateKey: String
         get() = buildString {
@@ -126,7 +130,12 @@ internal object LauncherSelfUpdatePolicy {
                 assetUrl = assetUrl,
                 sizeBytes = sizeBytes,
                 sha256 = sha256,
-                releaseNotesSummary = summarizeReleaseBody(body)
+                releaseNotesSummary = summarizeReleaseBody(body),
+                hasManifest = (0 until assets.length()).any { index ->
+                    val item = assets.getJSONObject(index)
+                    item.optString("name") == LauncherDelta.MANIFEST &&
+                        item.optString("browser_download_url") == assetUrl.substringBeforeLast('/') + "/" + LauncherDelta.MANIFEST
+                }
             )
         } catch (error: IllegalArgumentException) {
             throw error
@@ -161,7 +170,10 @@ internal object LauncherSelfUpdatePolicy {
             assetUrl = assetUrl,
             sizeBytes = null,
             sha256 = extractSha256FromBody(releasePageHtml),
-            releaseNotesSummary = "检测到官方正式版更新，可在应用内直接下载并覆盖安装。"
+            releaseNotesSummary = "检测到官方正式版更新，可在应用内直接下载并覆盖安装。",
+            hasManifest = expandedAssetsHtml.contains(
+                "href=\"${rawPath.substringBeforeLast('/')}/${LauncherDelta.MANIFEST}\""
+            )
         )
     }
 

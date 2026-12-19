@@ -1,5 +1,7 @@
 package com.example.limbuszhcn.update
 
+import com.example.limbuszhcn.TaskReporter
+
 import android.content.SharedPreferences
 import org.json.JSONArray
 import org.json.JSONObject
@@ -125,6 +127,7 @@ internal class MultiSourceGitHubClient(
         destinationDirectory.createDirectories()
         val safeFileName = sanitizeDownloadFileName(release.assetName)
         val finalFile = destinationDirectory.resolve(safeFileName)
+        TaskReporter.stage("正在检查本地缓存")
         if (finalFile.exists() && release.sha256 != null && finalFile.sha256() == release.sha256) {
             return DownloadResult(finalFile, fromCache = true)
         }
@@ -138,6 +141,7 @@ internal class MultiSourceGitHubClient(
         repeat(maxAttempts) { attempt ->
             try {
                 tempFile.deleteIfExists()
+                TaskReporter.stage(if (attempt == 0) "正在连接下载源" else "正在重试下载（第 ${attempt + 1} 次）")
                 val response = transport.execute(
                     MultiSourceHttpRequest(
                         url = validatedUrl,
@@ -159,7 +163,8 @@ internal class MultiSourceGitHubClient(
                     response.body.close()
                     throw DownloadValidationException("远端归档体积超出安全限制")
                 }
-                val (writtenBytes, actualSha256) = copyAndDigest(response, tempFile, maxBytes)
+                val (writtenBytes, actualSha256) = copyAndDigest(response, tempFile, maxBytes, release.sizeBytes)
+                TaskReporter.stage("正在校验下载文件")
                 if (response.contentLength > 0 && writtenBytes != response.contentLength) {
                     throw DownloadValidationException(
                         "归档大小校验失败：期望 ${response.contentLength} 字节，实际 $writtenBytes 字节"
@@ -403,8 +408,11 @@ internal class MultiSourceGitHubClient(
     private fun copyAndDigest(
         response: MultiSourceHttpResponse,
         destination: Path,
-        maxBytes: Long
+        maxBytes: Long,
+        assetSize: Long?
     ): Pair<Long, String> {
+        val expected = response.contentLength.takeIf { it > 0 } ?: assetSize ?: 0L
+        TaskReporter.download(0, expected)
         val digest = MessageDigest.getInstance("SHA-256")
         var total = 0L
         response.body.use { input ->
@@ -419,6 +427,7 @@ internal class MultiSourceGitHubClient(
                     }
                     output.write(buffer, 0, read)
                     digest.update(buffer, 0, read)
+                    TaskReporter.download(total, expected)
                 }
             }
         }

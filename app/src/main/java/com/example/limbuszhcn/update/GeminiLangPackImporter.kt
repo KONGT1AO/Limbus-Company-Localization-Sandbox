@@ -1,5 +1,7 @@
 package com.example.limbuszhcn.update
 
+import com.example.limbuszhcn.TaskReporter
+
 import android.content.Context
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
@@ -208,6 +210,7 @@ class GeminiLangPackImporter(
         allowIncrementalAutoMerge: Boolean = true
     ): LocalImportResult {
         require(archiveFile.isFile) { "压缩包不存在: ${archiveFile.absolutePath}" }
+        TaskReporter.stage("正在计算汉化包摘要")
         val archiveSha256 = sha256(archiveFile.toPath())
         resetDirectory(stagingRoot)
         try {
@@ -303,6 +306,7 @@ class GeminiLangPackImporter(
         try {
             var totalBytes = 0L
             var fileCount = 0
+            TaskReporter.files("正在读取本地汉化文件", 0)
             fun copyTree(doc: DocumentFile, relativePrefix: String) {
                 for (child in doc.listFiles()) {
                     val name = child.name ?: continue
@@ -334,6 +338,7 @@ class GeminiLangPackImporter(
                         if (totalBytes > MAX_TOTAL_UNCOMPRESSED_BYTES) {
                             error("汉化文件夹总大小超过安全上限")
                         }
+                        TaskReporter.files("正在读取本地汉化文件", fileCount)
                     }
                 }
             }
@@ -522,7 +527,9 @@ class GeminiLangPackImporter(
             val entries = mutableListOf<PatchFileEntry>()
             val combinedDigest = MessageDigest.getInstance("SHA-256")
 
+            var processed = 0
             for ((rel, file) in strippedFiles) {
+                TaskReporter.files("正在整理汉化文件", processed++, strippedFiles.size)
                 if (!rel.endsWith(".json", ignoreCase = true)) continue
                 if (rel.startsWith("Info/", ignoreCase = true) || rel.startsWith("Font/", ignoreCase = true)) {
                     continue
@@ -557,6 +564,7 @@ class GeminiLangPackImporter(
             val archiveSha = overrideArchiveSha256
                 ?: combinedDigest.digest().joinToString("") { "%02x".format(it) }
 
+            TaskReporter.files("正在整理汉化文件", processed, strippedFiles.size)
             val sortedEntries = entries.sortedBy { it.targetPath }
             val manifest = PatchManifest(
                 requestedVersion = effectiveVersion,
@@ -609,6 +617,7 @@ class GeminiLangPackImporter(
     )
 
     private fun collectStrippedFiles(sourceDir: Path): LinkedHashMap<String, Path> {
+        TaskReporter.stage("正在扫描汉化文件")
         val normalizedRoot = sourceDir.toAbsolutePath().normalize()
         val allFiles = Files.walk(normalizedRoot).use { stream ->
             stream.filter { it.isRegularFile() }.collect(Collectors.toList())
@@ -734,7 +743,9 @@ class GeminiLangPackImporter(
         }
 
         var mergedCount = 0
+        var processed = 0
         for ((rel, file) in strippedFiles) {
+            TaskReporter.files("正在合并增量补丁", processed++, strippedFiles.size)
             if (!rel.endsWith(".json", ignoreCase = true)) continue
             if (rel.startsWith("Info/", ignoreCase = true) || rel.startsWith("Font/", ignoreCase = true)) {
                 continue
@@ -769,6 +780,7 @@ class GeminiLangPackImporter(
             mergedCount += 1
         }
 
+        TaskReporter.files("正在合并增量补丁", processed, strippedFiles.size)
         if (mergedCount == 0) {
             throw ArchiveValidationException("增量补丁包中未检测到有效的本地化 JSON 文件")
         }
@@ -809,6 +821,7 @@ class GeminiLangPackImporter(
             Files.move(tmpInfo, infoDest, StandardCopyOption.REPLACE_EXISTING)
         }
 
+        TaskReporter.stage("正在更新增量清单")
         val sortedEntries = entryMap.values.sortedBy { it.targetPath }
         val combinedDigest = MessageDigest.getInstance("SHA-256")
         sortedEntries.forEach { entry ->
@@ -891,6 +904,7 @@ class GeminiLangPackImporter(
     }
 
     private fun extractZipToDirectory(archiveFile: File, targetRoot: Path) {
+        TaskReporter.files("正在解压汉化文件", 0)
         var totalBytes = 0L
         var count = 0
         ZipInputStream(BufferedInputStream(archiveFile.inputStream())).use { zis ->
@@ -915,6 +929,7 @@ class GeminiLangPackImporter(
                 BufferedOutputStream(dest.outputStream()).use { output ->
                     totalBytes += copyBounded(zis, output, maxSingle, safeRel)
                 }
+                TaskReporter.files("正在解压汉化文件", count)
                 if (totalBytes > MAX_TOTAL_UNCOMPRESSED_BYTES) {
                     throw ArchiveValidationException("解压总大小超过上限")
                 }
@@ -923,6 +938,7 @@ class GeminiLangPackImporter(
     }
 
     private fun extractSevenZToDirectory(archiveFile: File, targetRoot: Path) {
+        TaskReporter.files("正在解压汉化文件", 0)
         var totalBytes = 0L
         var count = 0
         val buffer = ByteArray(64 * 1024)
@@ -958,6 +974,7 @@ class GeminiLangPackImporter(
                     }
                 }
                 totalBytes += written
+                TaskReporter.files("正在解压汉化文件", count)
                 if (totalBytes > MAX_TOTAL_UNCOMPRESSED_BYTES) {
                     throw ArchiveValidationException("7z 解压总大小超过上限")
                 }

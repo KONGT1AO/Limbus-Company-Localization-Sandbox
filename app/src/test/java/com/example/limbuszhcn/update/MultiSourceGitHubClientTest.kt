@@ -1,5 +1,8 @@
 package com.example.limbuszhcn.update
 
+import com.example.limbuszhcn.TaskProgress
+import com.example.limbuszhcn.TaskReporter
+
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -144,9 +147,19 @@ class MultiSourceGitHubClientTest {
         assertEquals(expectedSha, release.sha256)
 
         val dlDir = tempFolder.newFolder("downloads").toPath()
-        val firstDownload = client.downloadAsset(release, dlDir)
+        val events = mutableListOf<TaskProgress>()
+        val firstDownload = TaskReporter.observe({ events.add(it) }) {
+            client.downloadAsset(release, dlDir)
+        }
+        assertEquals(payload.size.toLong(), events.last { it.unit == "B" }.completed)
+        assertEquals(1f, events.last { it.unit == "B" }.fraction)
+        assertEquals("正在校验下载文件", events.last().stage)
         assertFalse(firstDownload.fromCache)
-        val cachedDownload = client.downloadAsset(release, dlDir)
+        events.clear()
+        val cachedDownload = TaskReporter.observe({ events.add(it) }) {
+            client.downloadAsset(release, dlDir)
+        }
+        assertFalse(events.any { it.unit == "B" })
         assertTrue(cachedDownload.fromCache)
     }
 }

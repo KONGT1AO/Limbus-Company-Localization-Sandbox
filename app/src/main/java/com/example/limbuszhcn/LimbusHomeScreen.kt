@@ -3,6 +3,20 @@ package com.example.limbuszhcn
 import com.lody.virtual.client.hook.delegate.LimbusOrientationManager
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -30,21 +44,19 @@ import androidx.compose.foundation.shape.CutCornerShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -54,13 +66,17 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -126,8 +142,8 @@ internal fun LimbusPeScreenRedesign(
     onOpenTranslationTab: () -> Unit = {},
     onCheckTranslationSourceUpdateClick: () -> Unit = {},
     incrementalPatchState: IncrementalPatchUiState = IncrementalPatchUiState.Idle,
-    busy: Boolean,
-    busyMessage: String,
+    buttonTask: ButtonTask?,
+    showIndexRestartHint: Boolean,
     gameRunning: Boolean,
     message: String,
     onCancelTask: (() -> Unit)?,
@@ -164,16 +180,21 @@ internal fun LimbusPeScreenRedesign(
     onDownloadLauncherUpdateClick: (LauncherUpdateRelease) -> Unit = {},
     onCancelLauncherUpdateDownloadClick: () -> Unit = {},
     onInstallLauncherUpdateClick: (File) -> Unit = {},
-    onDismissLauncherUpdateClick: (LauncherUpdateRelease) -> Unit = {}
+    onDismissLauncherUpdateClick: (LauncherUpdateRelease) -> Unit = {},
+    taskProgress: () -> TaskProgress = { TaskProgress("") },
+    completionMillis: () -> Float = { 0f },
+    resultHint: String? = null
 ) {
     var selectedTab by remember { mutableStateOf(HostTab.Launch) }
     var showSettings by remember { mutableStateOf(false) }
 
-    BackHandler(enabled = showSettings) {
+    val busy = buttonTask != null
+    BackHandler(enabled = showSettings || busy) {
         showSettings = false
     }
 
     val launchHint = when {
+        gameRunning && translationEnabled && showIndexRestartHint -> "汉化已更新，重新启动后生效"
         gameRunning -> "游戏进程仍在运行，可直接返回，无需重新检查环境"
         !translationEnabled -> "当前以纯净官方原版模式启动"
         lastInstall?.indexActivated == true -> "汉化 v${lastInstall.version} 已挂载"
@@ -203,7 +224,11 @@ internal fun LimbusPeScreenRedesign(
             TerminalBottomBar(
                 selectedTab = selectedTab,
                 launchHint = launchHint,
-                busy = busy,
+                task = buttonTask,
+                completionMillis = completionMillis,
+                resultHint = resultHint,
+                progress = taskProgress,
+                onCancelTask = onCancelTask,
                 gameRunning = gameRunning,
                 showTranslationUpdateBadge = showTranslationUpdateBadge &&
                     (showSettings || selectedTab != HostTab.Translation),
@@ -219,89 +244,99 @@ internal fun LimbusPeScreenRedesign(
             )
         }
     ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-        ) {
-            if (showSettings) {
-                SettingsPage(
-                    busy = busy,
-                    gameRunning = gameRunning,
-                    message = message,
-                    selectedAppIcon = selectedAppIcon,
-                    onSelectAppIcon = onSelectAppIcon,
-                    screenOrientationMode = screenOrientationMode,
-                    onScreenOrientationModeChange = onScreenOrientationModeChange,
-                    autoCheckTranslationSourceEnabled = autoCheckTranslationSourceEnabled,
-                    onToggleAutoCheckTranslationSource = onToggleAutoCheckTranslationSource,
-                    forceOpenGlEsEnabled = forceOpenGlEsEnabled,
-                    onToggleForceOpenGlEs = onToggleForceOpenGlEs,
-                    launcherUpdateState = launcherUpdateState,
-                    onCheckLauncherUpdateClick = onCheckLauncherUpdateClick,
-                    onDownloadLauncherUpdateClick = onDownloadLauncherUpdateClick,
-                    onCancelLauncherUpdateDownloadClick = onCancelLauncherUpdateDownloadClick,
-                    onInstallLauncherUpdateClick = onInstallLauncherUpdateClick,
-                    onDismissLauncherUpdateClick = onDismissLauncherUpdateClick
-                )
-            } else {
-                when (selectedTab) {
-                    HostTab.Launch -> LaunchPage(
-                        containerStatus = containerStatus,
-                        lastInstall = lastInstall,
-                        fontStatus = fontStatus,
-                        translationEnabled = translationEnabled,
-                        compatibilityReport = compatibilityReport,
-                        message = message,
-                        iconRes = selectedAppIcon.iconRes,
-                        onRequestBatteryOptimization = onRequestBatteryOptimization,
-                        onOpenCompatibilitySettings = onOpenCompatibilitySettings
-                    )
-
-                    HostTab.Translation -> TranslationPage(
-                        lastInstall = lastInstall,
-                        cachedMeta = cachedMeta,
-                        fontStatus = fontStatus,
-                        dropInPath = dropInPath,
-                        translationEnabled = translationEnabled,
+        val currentPage = if (showSettings) null else selectedTab
+        AnimatedContent(
+            targetState = currentPage,
+            modifier = Modifier.fillMaxSize().padding(innerPadding),
+            transitionSpec = {
+                val settings = initialState == null || targetState == null
+                val direction = if ((targetState?.ordinal ?: Int.MAX_VALUE) >
+                    (initialState?.ordinal ?: Int.MAX_VALUE)) 1 else -1
+                val distance = if (settings) 4 else 10
+                (slideInHorizontally(tween(230)) { direction * it / distance } +
+                    fadeIn(tween(185, 35))) togetherWith
+                    (slideOutHorizontally(tween(180)) { -direction * it / distance } +
+                        fadeOut(tween(120)))
+            },
+            label = "Host page"
+        ) { page ->
+            Box(if (page == currentPage) Modifier else Modifier.blockInput()) {
+                if (page == null) {
+                    SettingsPage(
                         busy = busy,
+                        gameRunning = gameRunning,
                         message = message,
-                        hasDropInAccess = hasDropInAccess,
-                        translationSources = translationSources,
-                        selectedTranslationSource = selectedTranslationSource,
-                        translationSourceCheckState = translationSourceCheckState,
-                        incrementalPatchState = incrementalPatchState,
-                        onToggleTranslationEnabled = onToggleTranslationEnabled,
-                        onSelectTranslationSource = onSelectTranslationSource,
-                        onAddTranslationSource = onAddTranslationSource,
-                        onUpdateTranslationSource = onUpdateTranslationSource,
-                        onDeleteTranslationSource = onDeleteTranslationSource,
-                        onPullFromGithubClick = onPullFromGithubClick,
-                        onCheckTranslationSourceUpdateClick = onCheckTranslationSourceUpdateClick,
-                        onCheckIncrementalPatchClick = onCheckIncrementalPatchClick,
-                        onApplyIncrementalPatchClick = onApplyIncrementalPatchClick,
-                        onManagePacksClick = onManagePacksClick,
-                        onImportArchiveClick = onImportArchiveClick,
-                        onImportFolderClick = onImportFolderClick,
-                        onScanDropInAndRefreshClick = onScanDropInAndRefreshClick,
-                        onRequestDropInAccessClick = onRequestDropInAccessClick
+                        selectedAppIcon = selectedAppIcon,
+                        onSelectAppIcon = onSelectAppIcon,
+                        screenOrientationMode = screenOrientationMode,
+                        onScreenOrientationModeChange = onScreenOrientationModeChange,
+                        autoCheckTranslationSourceEnabled = autoCheckTranslationSourceEnabled,
+                        onToggleAutoCheckTranslationSource = onToggleAutoCheckTranslationSource,
+                        forceOpenGlEsEnabled = forceOpenGlEsEnabled,
+                        onToggleForceOpenGlEs = onToggleForceOpenGlEs,
+                        launcherUpdateState = launcherUpdateState,
+                        onCheckLauncherUpdateClick = onCheckLauncherUpdateClick,
+                        onDownloadLauncherUpdateClick = onDownloadLauncherUpdateClick,
+                        onCancelLauncherUpdateDownloadClick = onCancelLauncherUpdateDownloadClick,
+                        onInstallLauncherUpdateClick = onInstallLauncherUpdateClick,
+                        onDismissLauncherUpdateClick = onDismissLauncherUpdateClick
                     )
+                } else {
+                    when (page) {
+                        HostTab.Launch -> LaunchPage(
+                            busy = busy,
+                            containerStatus = containerStatus,
+                            lastInstall = lastInstall,
+                            fontStatus = fontStatus,
+                            translationEnabled = translationEnabled,
+                            compatibilityReport = compatibilityReport,
+                            message = message,
+                            iconRes = selectedAppIcon.iconRes,
+                            onRequestBatteryOptimization = onRequestBatteryOptimization,
+                            onOpenCompatibilitySettings = onOpenCompatibilitySettings
+                        )
 
-                    HostTab.Maintenance -> MaintenancePage(
-                        containerStatus = containerStatus,
-                        busy = busy,
-                        message = message,
-                        onSyncInstalledGame = onSyncInstalledGame,
-                        onExportResources = onExportResources,
-                        onImportResources = onImportResources,
-                        onExportDebugLogs = onExportDebugLogs
-                    )
+                        HostTab.Translation -> TranslationPage(
+                            lastInstall = lastInstall,
+                            cachedMeta = cachedMeta,
+                            fontStatus = fontStatus,
+                            dropInPath = dropInPath,
+                            translationEnabled = translationEnabled,
+                            busy = busy,
+                            message = message,
+                            hasDropInAccess = hasDropInAccess,
+                            translationSources = translationSources,
+                            selectedTranslationSource = selectedTranslationSource,
+                            translationSourceCheckState = translationSourceCheckState,
+                            incrementalPatchState = incrementalPatchState,
+                            onToggleTranslationEnabled = onToggleTranslationEnabled,
+                            onSelectTranslationSource = onSelectTranslationSource,
+                            onAddTranslationSource = onAddTranslationSource,
+                            onUpdateTranslationSource = onUpdateTranslationSource,
+                            onDeleteTranslationSource = onDeleteTranslationSource,
+                            onPullFromGithubClick = onPullFromGithubClick,
+                            onCheckTranslationSourceUpdateClick = onCheckTranslationSourceUpdateClick,
+                            onCheckIncrementalPatchClick = onCheckIncrementalPatchClick,
+                            onApplyIncrementalPatchClick = onApplyIncrementalPatchClick,
+                            onManagePacksClick = onManagePacksClick,
+                            onImportArchiveClick = onImportArchiveClick,
+                            onImportFolderClick = onImportFolderClick,
+                            onScanDropInAndRefreshClick = onScanDropInAndRefreshClick,
+                            onRequestDropInAccessClick = onRequestDropInAccessClick
+                        )
+
+                        HostTab.Maintenance -> MaintenancePage(
+                            containerStatus = containerStatus,
+                            busy = busy,
+                            message = message,
+                            onSyncInstalledGame = onSyncInstalledGame,
+                            onExportResources = onExportResources,
+                            onImportResources = onImportResources,
+                            onExportDebugLogs = onExportDebugLogs
+                        )
+                    }
                 }
             }
-        }
-
-        if (busy) {
-            TerminalBusyDialog(message = busyMessage, onCancel = onCancelTask)
         }
     }
 }
@@ -492,13 +527,20 @@ private fun TerminalBackArrowIcon(color: Color, modifier: Modifier = Modifier) {
 private fun TerminalBottomBar(
     selectedTab: HostTab,
     launchHint: String,
-    busy: Boolean,
+    task: ButtonTask?,
+    completionMillis: () -> Float,
+    resultHint: String?,
+    progress: () -> TaskProgress,
+    onCancelTask: (() -> Unit)?,
     gameRunning: Boolean,
     showTranslationUpdateBadge: Boolean = false,
     onTabSelected: (HostTab) -> Unit,
     onLaunchGameClick: () -> Unit,
     onRestartGameClick: () -> Unit
 ) {
+    val busy = task != null
+    val showBoth = task?.showBoth ?: gameRunning
+    val update = progress()
     Surface(
         color = MaterialTheme.colorScheme.background,
         tonalElevation = 0.dp,
@@ -510,46 +552,56 @@ private fun TerminalBottomBar(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            val hintColor by animateColorAsState(
+                if (resultHint != null) LimbusSuccess else MaterialTheme.colorScheme.onSurfaceVariant,
+                tween(180), label = "Task result"
+            )
             Text(
-                text = launchHint,
+                text = resultHint ?: task?.hint(update, launchHint) ?: launchHint,
                 modifier = Modifier.fillMaxWidth(),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = if (busy || resultHint != null) 1 else Int.MAX_VALUE,
+                overflow = TextOverflow.Ellipsis,
+                color = hintColor,
                 style = MaterialTheme.typography.labelSmall,
                 textAlign = TextAlign.Center
             )
-            Button(
-                onClick = onLaunchGameClick,
-                enabled = !busy,
-                shape = ControlShape,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(54.dp)
-            ) {
-                Text(
-                    text = if (gameRunning) "返回游戏" else "进入《边狱公司》",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Black,
-                    letterSpacing = 0.8.sp
-                )
-            }
-            if (gameRunning) {
-                OutlinedButton(
-                    onClick = onRestartGameClick,
-                    enabled = !busy,
+            TaskButtonSlot(task?.takeUnless { it.useRestartButton }, update, completionMillis, onCancelTask) {
+                MotionButton(
+                    onClick = { if (!busy) onLaunchGameClick() },
+                    enabled = !busy || task?.outcome == TaskOutcome.Success && !task.useRestartButton,
                     shape = ControlShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    ),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(44.dp)
+                        .height(54.dp)
                 ) {
                     Text(
-                        text = "重新启动并校验",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
+                        text = if (showBoth) "返回游戏" else "进入《边狱公司》",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 0.8.sp
                     )
+                }
+            }
+            if (showBoth) {
+                TaskButtonSlot(task?.takeIf { it.useRestartButton }, update, completionMillis) {
+                    MotionOutlinedButton(
+                        onClick = { if (!busy) onRestartGameClick() },
+                        enabled = !busy || task?.outcome == TaskOutcome.Success && task.useRestartButton,
+                        shape = ControlShape,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp)
+                    ) {
+                        Text(
+                            text = "重新启动并校验",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
             Row(
@@ -561,15 +613,16 @@ private fun TerminalBottomBar(
             ) {
                 HostTab.values().forEach { tab ->
                     val selected = tab == selectedTab
+                    val tabColor by animateColorAsState(
+                        if (selected) MaterialTheme.colorScheme.surfaceVariant else Color.Transparent,
+                        tween(160), label = "Tab highlight"
+                    )
                     val showDot = tab == HostTab.Translation && showTranslationUpdateBadge
                     Box(
                         modifier = Modifier
                             .weight(1f)
                             .clip(RoundedCornerShape(6.dp))
-                            .background(
-                                if (selected) MaterialTheme.colorScheme.surfaceVariant
-                                else Color.Transparent
-                            )
+                            .background(tabColor)
                             .clickable { onTabSelected(tab) }
                             .padding(vertical = 8.dp),
                         contentAlignment = Alignment.Center
@@ -613,6 +666,7 @@ private fun TerminalBottomBar(
 
 @Composable
 private fun LaunchPage(
+    busy: Boolean,
     containerStatus: ContainerStatus,
     lastInstall: PatchInstallSummary?,
     fontStatus: String,
@@ -658,9 +712,9 @@ private fun LaunchPage(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall
             )
-            Button(
+            MotionButton(
                 onClick = onRequestBatteryOptimization,
-                enabled = !compatibilityReport.isIgnoringBatteryOptimizations,
+                enabled = !busy && !compatibilityReport.isIgnoringBatteryOptimizations,
                 shape = ControlShape,
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -672,8 +726,9 @@ private fun LaunchPage(
                     }
                 )
             }
-            OutlinedButton(
+            MotionOutlinedButton(
                 onClick = onOpenCompatibilitySettings,
+                enabled = !busy,
                 shape = ControlShape,
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -905,12 +960,14 @@ private fun TranslationPage(
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
-                    Text(
-                        text = if (translationEnabled) "中文文本与字体注入已启用"
-                        else "游戏将以官方原始语言运行",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodySmall
-                    )
+                    Crossfade(translationEnabled, animationSpec = tween(160), label = "Language mode") { enabled ->
+                        Text(
+                            text = if (enabled) "中文文本与字体注入已启用"
+                            else "游戏将以官方原始语言运行",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                 }
                 Switch(
                     checked = translationEnabled,
@@ -952,7 +1009,7 @@ private fun TranslationPage(
                             color = MaterialTheme.colorScheme.onSurface,
                             style = MaterialTheme.typography.bodySmall
                         )
-                        Button(
+                        MotionButton(
                             onClick = onRequestDropInAccessClick,
                             enabled = !busy,
                             shape = ControlShape,
@@ -1092,7 +1149,7 @@ private fun TranslationPage(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Button(
+                        MotionButton(
                             onClick = onPullFromGithubClick,
                             enabled = !busy,
                             shape = ControlShape,
@@ -1100,7 +1157,7 @@ private fun TranslationPage(
                         ) {
                             Text("在线下载并更新全量汉化")
                         }
-                        OutlinedButton(
+                        MotionOutlinedButton(
                             onClick = onCheckTranslationSourceUpdateClick,
                             enabled = !busy && activeSourceCheck !is TranslationSourceCheckState.Checking,
                             shape = ControlShape
@@ -1175,7 +1232,7 @@ private fun TranslationPage(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Button(
+                        MotionButton(
                             onClick = {
                                 if (activeRelease != null) {
                                     onApplyIncrementalPatchClick(activeRelease)
@@ -1188,7 +1245,7 @@ private fun TranslationPage(
                         ) {
                             Text("下载并叠加增量")
                         }
-                        OutlinedButton(
+                        MotionOutlinedButton(
                             onClick = onCheckIncrementalPatchClick,
                             enabled = !busy && incrementalPatchState !is IncrementalPatchUiState.Checking,
                             shape = ControlShape
@@ -1202,7 +1259,7 @@ private fun TranslationPage(
                     title = "汉化包管理与导入",
                     badge = "自由切换"
                 ) {
-                    Button(
+                    MotionButton(
                         onClick = onManagePacksClick,
                         enabled = !busy,
                         shape = ControlShape,
@@ -1214,7 +1271,7 @@ private fun TranslationPage(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        OutlinedButton(
+                        MotionOutlinedButton(
                             onClick = onImportArchiveClick,
                             enabled = !busy,
                             shape = ControlShape,
@@ -1222,7 +1279,7 @@ private fun TranslationPage(
                         ) {
                             Text("导入 .zip / .7z")
                         }
-                        OutlinedButton(
+                        MotionOutlinedButton(
                             onClick = onImportFolderClick,
                             enabled = !busy,
                             shape = ControlShape,
@@ -1231,7 +1288,7 @@ private fun TranslationPage(
                             Text("导入文件夹")
                         }
                     }
-                    OutlinedButton(
+                    MotionOutlinedButton(
                         onClick = onScanDropInAndRefreshClick,
                         enabled = !busy,
                         shape = ControlShape,
@@ -1245,8 +1302,9 @@ private fun TranslationPage(
         }
     }
 
-    if (showSourceDialog) {
+    MotionDialog(Unit.takeIf { showSourceDialog }) { _, motion ->
         TranslationSourceManageDialog(
+            motion = motion,
             sources = translationSources,
             selectedSource = selectedTranslationSource,
             onDismiss = { showSourceDialog = false },
@@ -1318,6 +1376,7 @@ private fun IncrementalReleaseBox(release: GitHubPackReleaseInfo) {
 
 @Composable
 private fun TranslationSourceManageDialog(
+    motion: Modifier,
     sources: List<TranslationSource>,
     selectedSource: TranslationSource,
     onDismiss: () -> Unit,
@@ -1333,6 +1392,7 @@ private fun TranslationSourceManageDialog(
     var formError by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
+        modifier = motion,
         onDismissRequest = onDismiss,
         shape = PanelShape,
         title = {
@@ -1465,7 +1525,7 @@ private fun TranslationSourceManageDialog(
                                         horizontalArrangement = Arrangement.End,
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        TextButton(
+                                        MotionTextButton(
                                             onClick = {
                                                 editingSourceId = source.id
                                                 nameInput = source.name
@@ -1476,7 +1536,7 @@ private fun TranslationSourceManageDialog(
                                         ) {
                                             Text("编辑")
                                         }
-                                        TextButton(
+                                        MotionTextButton(
                                             onClick = { onDelete(source.id) }
                                         ) {
                                             Text("删除", color = MaterialTheme.colorScheme.error)
@@ -1486,7 +1546,7 @@ private fun TranslationSourceManageDialog(
                             }
                         }
                     }
-                    OutlinedButton(
+                    MotionOutlinedButton(
                         onClick = {
                             editingSourceId = null
                             nameInput = ""
@@ -1504,7 +1564,7 @@ private fun TranslationSourceManageDialog(
         },
         confirmButton = {
             if (editingMode) {
-                Button(
+                MotionButton(
                     onClick = {
                         val err = if (editingSourceId == null) {
                             onAdd(nameInput, urlInput)
@@ -1524,14 +1584,14 @@ private fun TranslationSourceManageDialog(
                     Text("保存")
                 }
             } else {
-                TextButton(onClick = onDismiss) {
+                MotionTextButton(onClick = onDismiss) {
                     Text("关闭")
                 }
             }
         },
         dismissButton = {
             if (editingMode) {
-                TextButton(
+                MotionTextButton(
                     onClick = {
                         editingMode = false
                         editingSourceId = null
@@ -1599,7 +1659,7 @@ private fun MaintenancePage(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall
             )
-            OutlinedButton(
+            MotionOutlinedButton(
                 onClick = onSyncInstalledGame,
                 enabled = !busy,
                 shape = ControlShape,
@@ -1621,7 +1681,7 @@ private fun MaintenancePage(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                OutlinedButton(
+                MotionOutlinedButton(
                     onClick = onExportResources,
                     enabled = containerStatus.gameImported && !busy,
                     shape = ControlShape,
@@ -1629,7 +1689,7 @@ private fun MaintenancePage(
                 ) {
                     Text("迁出资源 ZIP")
                 }
-                OutlinedButton(
+                MotionOutlinedButton(
                     onClick = onImportResources,
                     enabled = !busy,
                     shape = ControlShape,
@@ -1648,7 +1708,7 @@ private fun MaintenancePage(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall
             )
-            OutlinedButton(
+            MotionOutlinedButton(
                 onClick = onExportDebugLogs,
                 enabled = !busy,
                 shape = ControlShape,
@@ -1730,7 +1790,7 @@ private fun SettingsPage(
 
                     when (launcherUpdateState) {
                         LauncherUpdateState.Idle -> {
-                            OutlinedButton(
+                            MotionOutlinedButton(
                                 onClick = onCheckLauncherUpdateClick,
                                 enabled = !busy,
                                 shape = ControlShape,
@@ -1760,7 +1820,7 @@ private fun SettingsPage(
 
                         is LauncherUpdateState.UpToDate -> {
                             InfoStrip(launcherUpdateState.checkedAtSummary)
-                            OutlinedButton(
+                            MotionOutlinedButton(
                                 onClick = onCheckLauncherUpdateClick,
                                 enabled = !busy,
                                 shape = ControlShape,
@@ -1795,7 +1855,9 @@ private fun SettingsPage(
                                     )
                                     release.sizeBytes?.let { bytes ->
                                         Text(
-                                            text = "安装包大小：${formatMegabytes(bytes)}",
+                                            text = release.delta?.let {
+                                        "增量更新 · ${formatMegabytes(it.size)} · 节省 ${(bytes - it.size) * 100 / bytes}%"
+                                    } ?: "完整更新 · ${formatMegabytes(bytes)}",
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             style = MaterialTheme.typography.labelSmall
                                         )
@@ -1806,15 +1868,15 @@ private fun SettingsPage(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Button(
+                                MotionButton(
                                     onClick = { onDownloadLauncherUpdateClick(release) },
                                     enabled = !busy,
                                     shape = ControlShape,
                                     modifier = Modifier.weight(1.4f)
                                 ) {
-                                    Text("应用内下载更新", fontWeight = FontWeight.Bold)
+                                    Text(if (release.delta != null) "下载增量更新" else "应用内下载更新", fontWeight = FontWeight.Bold)
                                 }
-                                OutlinedButton(
+                                MotionOutlinedButton(
                                     onClick = { onDismissLauncherUpdateClick(release) },
                                     enabled = !busy,
                                     shape = ControlShape,
@@ -1835,8 +1897,8 @@ private fun SettingsPage(
                             }
                             Text(
                                 text = buildString {
-                                    append("正在下载 ${launcherUpdateState.release.displayLabel}")
-                                    append(" · ${formatMegabytes(downloaded)}")
+                                    append(launcherUpdateState.phase)
+                                    if (total > 0 || downloaded > 0) append(" · ${formatMegabytes(downloaded)}")
                                     if (total > 0L) {
                                         val pct = ((downloaded * 100L) / total).coerceIn(0L, 100L)
                                         append(" / ${formatMegabytes(total)} ($pct%)")
@@ -1846,8 +1908,9 @@ private fun SettingsPage(
                                 style = MaterialTheme.typography.bodySmall
                             )
                             if (progress != null) {
+                                val fraction by animateFloatAsState(progress, tween(140), label = "App update")
                                 LinearProgressIndicator(
-                                    progress = { progress },
+                                    progress = { fraction },
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(6.dp)
@@ -1861,12 +1924,12 @@ private fun SettingsPage(
                                         .clip(RoundedCornerShape(3.dp))
                                 )
                             }
-                            OutlinedButton(
+                            MotionOutlinedButton(
                                 onClick = onCancelLauncherUpdateDownloadClick,
                                 shape = ControlShape,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Text("取消下载")
+                                Text("取消更新")
                             }
                         }
 
@@ -1884,7 +1947,7 @@ private fun SettingsPage(
                                     modifier = Modifier.padding(12.dp)
                                 )
                             }
-                            Button(
+                            MotionButton(
                                 onClick = { onInstallLauncherUpdateClick(launcherUpdateState.apkFile) },
                                 enabled = !busy,
                                 shape = ControlShape,
@@ -1900,7 +1963,7 @@ private fun SettingsPage(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                OutlinedButton(
+                                MotionOutlinedButton(
                                     onClick = onCheckLauncherUpdateClick,
                                     enabled = !busy,
                                     shape = ControlShape,
@@ -1909,7 +1972,7 @@ private fun SettingsPage(
                                     Text("重新检查")
                                 }
                                 launcherUpdateState.release?.let { release ->
-                                    Button(
+                                    MotionButton(
                                         onClick = { onDownloadLauncherUpdateClick(release) },
                                         enabled = !busy,
                                         shape = ControlShape,
@@ -2026,6 +2089,7 @@ private fun SettingsPage(
                             val selected = screenOrientationMode == mode
                             Surface(
                                 onClick = { onScreenOrientationModeChange(mode) },
+                                enabled = !busy,
                                 shape = CutCornerShape(topEnd = 6.dp, bottomStart = 6.dp),
                                 color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.15f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
                                 border = BorderStroke(
@@ -2379,37 +2443,149 @@ private fun InfoStrip(text: String) {
 }
 
 @Composable
-private fun TerminalBusyDialog(message: String, onCancel: (() -> Unit)? = null) {
-    AlertDialog(
-        onDismissRequest = {},
-        shape = PanelShape,
-        confirmButton = {
-            if (onCancel != null) {
-                TextButton(onClick = onCancel) {
-                    Text("取消当前任务")
-                }
-            }
-        },
-        title = {
-            Text(
-                text = "PROCESSING",
-                color = MaterialTheme.colorScheme.secondary,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold
-            )
-        },
-        text = {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(28.dp),
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Text(message, style = MaterialTheme.typography.bodyMedium)
+private fun TaskButtonSlot(
+    task: ButtonTask?,
+    update: TaskProgress,
+    completionMillis: () -> Float,
+    onCancel: (() -> Unit)? = null,
+    button: @Composable () -> Unit
+) {
+    // Fade onto the real button so its original border, typography and padding match exactly.
+    val restoring = task?.outcome == TaskOutcome.Success
+    Box {
+        if (task == null || restoring) {
+            Box(if (restoring) Modifier.blockInput().clearAndSetSemantics {} else Modifier) {
+                button()
             }
         }
-    )
+        if (task != null) {
+            TaskButtonProgress(task, update, completionMillis, onCancel)
+        }
+    }
+}
+
+@Composable
+private fun TaskButtonProgress(
+    task: ButtonTask,
+    update: TaskProgress,
+    completionMillis: () -> Float,
+    onCancel: (() -> Unit)?
+) {
+    val colors = MaterialTheme.colorScheme
+    val fraction = update.fraction
+    val running = task.outcome == null
+    val success = task.outcome == TaskOutcome.Success
+    val motion = task.motion
+    val track = when (task.outcome) {
+        TaskOutcome.Failed -> colors.errorContainer
+        TaskOutcome.Cancelled -> colors.surfaceVariant
+        else -> if (task.useRestartButton) colors.surface else colors.primaryContainer
+    }
+    val ink = if (task.outcome == TaskOutcome.Failed) colors.onErrorContainer else colors.onSurface
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(if (task.useRestartButton) 44.dp else 54.dp)
+            .graphicsLayer { if (success) alpha = 1f - motion.restore(completionMillis()) }
+            .clip(ControlShape)
+            .background(track)
+            .semantics {
+                if (running) {
+                    progressBarRangeInfo = fraction?.let { ProgressBarRangeInfo(it, 0f..1f) }
+                        ?: ProgressBarRangeInfo.Indeterminate
+                }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        if (running || success) {
+            key(if (update.launchStep > 0) "launch" else update.stage) {
+                val value by animateFloatAsState(fraction ?: 0f, tween(140), label = "Button progress")
+                Canvas(Modifier.matchParentSize()) {
+                    val fill = if (success) motion.fill(completionMillis()) else 0f
+                    val width = size.width * (value + (1f - value) * fill)
+                    drawRect(colors.primary, size = size.copy(width = width))
+                }
+            }
+            if (fraction == null || update.launchStep > 0) {
+                val sweep by rememberInfiniteTransition(label = "Task activity").animateFloat(
+                    initialValue = -.35f, targetValue = 1f,
+                    animationSpec = infiniteRepeatable(tween(1450, easing = LinearEasing)),
+                    label = "Highlight"
+                )
+                Canvas(Modifier.matchParentSize()) {
+                    val left = sweep * size.width
+                    val opacity = if (success) 1f - motion.fill(completionMillis()) else 1f
+                    drawRect(
+                        Brush.horizontalGradient(
+                            listOf(Color.Transparent, colors.primary.copy(alpha = .68f * opacity), Color.Transparent),
+                            startX = left, endX = left + size.width * .35f
+                        )
+                    )
+                }
+            }
+        }
+        val textStyle = if (task.useRestartButton) MaterialTheme.typography.titleSmall
+            else MaterialTheme.typography.titleMedium
+        Row(
+            modifier = Modifier.fillMaxSize()
+                .graphicsLayer { if (success) alpha = motion.stageAlpha(completionMillis()) }
+                .then(if (success) Modifier.clearAndSetSemantics {} else Modifier),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            AnimatedContent(
+                targetState = update,
+                modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
+                contentAlignment = Alignment.Center,
+                transitionSpec = { fadeIn(tween(125)) togetherWith fadeOut(tween(95)) },
+                contentKey = { it.stage },
+                label = "Task stage"
+            ) { stage ->
+                Text(
+                    if (success) task.stageLabel(stage) else task.label(stage),
+                    style = textStyle, color = ink, fontWeight = FontWeight.Bold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center
+                )
+            }
+            if (running && onCancel != null) {
+                Box(
+                    Modifier.width(68.dp).height(54.dp)
+                        .background(colors.background.copy(alpha = .35f))
+                        .clickable(onClick = onCancel),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("取消", color = colors.onSurface, fontWeight = FontWeight.Bold)
+                }
+            } else if (success && task.kind == TaskKind.Transfer) {
+                Spacer(Modifier.width(68.dp))
+            }
+        }
+        if (success && motion == CompletionMotion.Full) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Canvas(Modifier.size(20.dp)) {
+                    val t = motion.check(completionMillis())
+                    val start = Offset(size.width * .1f, size.height * .53f)
+                    val joint = Offset(size.width * .37f, size.height * .8f)
+                    val end = Offset(size.width * .92f, size.height * .2f)
+                    val stroke = 2.4.dp.toPx()
+                    if (t > 0f) {
+                        val first = (t / .32f).coerceAtMost(1f)
+                        drawLine(colors.onPrimary, start, start + (joint - start) * first, stroke, StrokeCap.Round)
+                    }
+                    if (t > .32f) {
+                        val second = (t - .32f) / .68f
+                        drawLine(colors.onPrimary, joint, joint + (end - joint) * second, stroke, StrokeCap.Round)
+                    }
+                }
+                Text(
+                    task.label(update),
+                    modifier = Modifier.graphicsLayer { alpha = motion.check(completionMillis()) },
+                    style = textStyle, color = colors.onPrimary, fontWeight = FontWeight.Bold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+    }
 }

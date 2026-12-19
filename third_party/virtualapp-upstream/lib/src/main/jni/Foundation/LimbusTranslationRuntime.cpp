@@ -8129,6 +8129,172 @@ void *read_tmp_font_material_field(void *instance) {
     return read_named_object_field(instance, kFontMatFields, 1);
 }
 
+// Temporary WinRate diagnostics. Address keys only correlate log records on
+// this thread. Never dereference an address from the diagnostic history.
+namespace winrate_diagnostics {
+enum class Kind { Status, Binding, Vertex, Transition, Anomaly, Count };
+static thread_local bool sampling = false;
+
+bool allow(Kind kind) {
+    constexpr int limits[] = {6, 18, 64, 96, 48};
+    static_assert(sizeof(limits) / sizeof(*limits) == static_cast<size_t>(Kind::Count), "trace budgets");
+    static thread_local int64_t second = -1;
+    static thread_local int counts[static_cast<size_t>(Kind::Count)] = {};
+    if (sampling || g_gchandle_free == nullptr) return false;
+    const int64_t now = monotonic_time_ns() / 1000000000LL;
+    if (second != now) {
+        second = now;
+        for (int &c : counts) c = 0;
+    }
+    const auto index = static_cast<size_t>(kind);
+    if (counts[index] >= limits[index]) return false;
+    ++counts[index];
+    return true;
+}
+
+struct Sample {
+    Sample() { sampling = true; }
+    ~Sample() { sampling = false; }
+};
+
+std::string describe(void *mat, const ManagedObjectPin &pin) {
+    if (!pin.alive()) return "-";
+    float face[4] = {}, glow[4] = {}, power = 0;
+    bool enabled = false;
+    const bool f = read_material_has_property(mat, "_FaceColor") &&
+            read_material_color_property(mat, "_FaceColor", face);
+    const bool g = read_material_has_property(mat, "_GlowColor") &&
+            read_material_color_property(mat, "_GlowColor", glow);
+    const bool p = read_material_has_property(mat, "_GlowPower") &&
+            read_material_float_property(mat, "_GlowPower", &power);
+    const bool k = read_material_keyword_property(mat, "GLOW_ON", &enabled);
+    char buf[224];
+    snprintf(buf, sizeof(buf), "%p/F%d(%.3f,%.3f,%.3f,%.3f)/G%d:%d(%.3f,%.3f,%.3f,%.3f)/P%d:%.3f",
+             mat, f, face[0], face[1], face[2], face[3], k ? int(enabled) : -1, g,
+             glow[0], glow[1], glow[2], glow[3], p, power);
+    return buf;
+}
+
+struct Track {
+    void *tmp = nullptr;
+    int64_t until = 0;
+    bool changed = false;
+    std::string previous, current;
+};
+static thread_local Track tracks[32];
+static thread_local size_t next_track = 0;
+
+Track *lookup(void *tmp, bool create = false) {
+    if (!tmp || sampling || (!create && !next_track)) return nullptr;
+    for (auto &t : tracks) {
+        if (t.tmp != tmp) continue;
+        if (t.until >= monotonic_time_ns()) return &t;
+        t = {};
+        break;
+    }
+    if (!create) return nullptr;
+    auto &t = tracks[next_track++ % 32];
+    t = {};
+    t.tmp = tmp;
+    return &t;
+}
+
+std::string gradient(void *tmp) {
+    bool enabled = false;
+    float v[16] = {};
+    const bool known = invoke_bool_getter(g_tmp_get_enable_vertex_gradient_info, tmp, &enabled);
+    const bool read = invoke_vertex_gradient_getter(g_tmp_get_text_color_gradient_info, tmp, v);
+    std::string result = known ? (enabled ? "on" : "off") : "?";
+    if (!read) return result + "/unread";
+    for (int i = 0; i < 16; i += 4) {
+        char rgba[80];
+        snprintf(rgba, sizeof(rgba), "(%.2f,%.2f,%.2f,%.2f)", v[i], v[i+1], v[i+2], v[i+3]);
+        result += rgba;
+    }
+    return result;
+}
+
+// Never call get_fontMaterial: the getter itself may allocate a new instance.
+void trace(Kind kind, const char *event, void *tmp, void *incoming = nullptr,
+           void *origin = nullptr) {
+    if (!tmp || !allow(kind) || !is_unity_object_alive(tmp)) return;
+    const auto *track = lookup(tmp);
+    Sample guard;
+    ManagedObjectPin tmp_pin(tmp);
+    if (!tmp_pin.alive()) return;
+    ManagedObjectPin incoming_pin(incoming);
+    void *source = nullptr, *clone = nullptr;
+    bool special = false;
+    std::string label;
+    pthread_mutex_lock(&g_font_state_lock);
+    auto it = g_original_tmp_states.find(tmp);
+    if (it != g_original_tmp_states.end()) {
+        const auto &s = it->second;
+        source = resolve_live_object(s.source_material_weak_handle, s.source_material);
+        clone = resolve_live_object(s.translated_material_weak_handle, s.translated_material);
+        special = s.preserve_special_effect;
+        label = s.battle_winrate_text;
+    }
+    pthread_mutex_unlock(&g_font_state_lock);
+    ManagedObjectPin source_pin(source), clone_pin(clone);
+    void *shared = invoke_object_getter(g_tmp_get_shared_material_info, tmp);
+    ManagedObjectPin shared_pin(shared);
+    void *local = read_tmp_font_material_field(tmp);
+    ManagedObjectPin local_pin(local);
+    float vertex[4] = {};
+    const bool has_vertex = invoke_color_getter(g_tmp_get_text_color_info, tmp, vertex);
+    const auto src_info = describe(source, source_pin);
+    const auto clone_info = clone == source ? src_info : describe(clone, clone_pin);
+    const auto shared_info = shared == clone ? clone_info :
+            shared == source ? src_info : describe(shared, shared_pin);
+    const auto local_info = local == shared ? shared_info :
+            local == clone ? clone_info : describe(local, local_pin);
+    const auto incoming_info = incoming == source ? src_info : describe(incoming, incoming_pin);
+    LT_LOGI("[Battle324/WinRate] %s tmp=%p name=%.96s parent=%.96s"
+            " prev=%.48s next=%.48s saved=%.48s special=%d vertex=%d(%.3f,%.3f,%.3f,%.3f)"
+            " grad=%s origin=%p incoming=%s src=%s clone=%s shared=%s local=%s",
+            event, tmp, read_unity_object_name(tmp).c_str(), read_unity_parent_name(tmp).c_str(),
+            track ? track->previous.c_str() : "-", track ? track->current.c_str() : "-",
+            label.c_str(), special, has_vertex, vertex[0], vertex[1], vertex[2], vertex[3],
+            gradient(tmp).c_str(), origin, incoming_info.c_str(),
+            src_info.c_str(), clone_info.c_str(), shared_info.c_str(), local_info.c_str());
+}
+
+void text(void *tmp, const std::string &value, bool bottom, bool before) {
+    if (!bottom) return;
+    auto *t = lookup(tmp, true);
+    if (!t) return;
+    t->until = monotonic_time_ns() + 180000000000LL;
+    if (before) {
+        trace(Kind::Binding, "before", tmp);
+        return;
+    }
+    const std::string label = value.substr(0, 48);
+    t->changed = t->current != label;
+    t->previous = t->current;
+    t->current = label;
+    trace(t->changed ? Kind::Transition : Kind::Status,
+          t->changed ? "transition" : "repeat", tmp);
+}
+
+void submission(void *tmp, const char *event) {
+    if (auto *t = lookup(tmp)) {
+        trace(t->changed ? Kind::Transition : Kind::Status, event, tmp);
+    }
+}
+
+void bound(void *tmp, void *requested, const char *event) {
+    if (lookup(tmp)) trace(Kind::Binding, event, tmp, nullptr, requested);
+}
+
+void owner(void *tmp, void *mat, bool mismatch, bool bottom) {
+    if (bottom) {
+        trace(mismatch ? Kind::Anomaly : Kind::Status,
+              mismatch ? "owner-mismatch" : "owner-update", tmp, mat);
+    }
+}
+} // namespace winrate_diagnostics
+
 TmpComponentState capture_tmp_component_state(
         void *instance, void *font, size_t source_visible_codepoints) {
     TmpComponentState candidate;
@@ -8381,6 +8547,23 @@ bool is_battle_skill_banner_control(const std::string &component_name,
     // 并在其下方挂载 _CustomTextByUnitInformationVisualEffects 子控件渲染技能标题。
     return component_name.find("CustomTextByUnitInformationVisualEffects") != std::string::npos &&
            (parent_name == "SkillNameText" || parent_name == "Name");
+}
+
+// 同形技能名不产生翻译记录。仅在本次标题排版时选用中文字体，
+// 避免将短词登记为全局译文或因日文字体恰好有字形而丢失托底。
+bool needs_identity_skill_title_style(
+        const std::string &source, const std::string &display_text,
+        bool battle_banner, bool winrate, bool special, bool has_kana) {
+    if (!battle_banner || winrate || special || has_kana ||
+        source.empty() || source != display_text) return false;
+    const std::string visible = strip_tmp_tags_for_glyph_preload(display_text);
+    size_t offset = 0;
+    uint32_t cp = 0;
+    while (decode_next_utf8_codepoint(visible, &offset, &cp)) {
+        if ((cp >= 0x3400 && cp <= 0x4dbf) || (cp >= 0x4e00 && cp <= 0x9fff) ||
+            (cp >= 0xf900 && cp <= 0xfaff)) return true;
+    }
+    return false;
 }
 
 bool is_loading_screen_hint_title(const std::string &display_text) {
@@ -8670,6 +8853,7 @@ void *ensure_translated_tmp_material(void *instance) {
                         instance, special_mat, g_tmp_set_shared_material_info);
             }
             set_tmp_component_font_material(instance, special_mat);
+            winrate_diagnostics::bound(instance, special_mat, "special-bound");
             return special_mat;
         }
     }
@@ -8706,6 +8890,7 @@ void *ensure_translated_tmp_material(void *instance) {
             // material has no visible effect and explains why later offset
             // increases appeared to do nothing.
             set_tmp_component_font_material(instance, saved_material);
+            if (bottom_status) winrate_diagnostics::trace(winrate_diagnostics::Kind::Status, "reuse", instance);
             bool underlay_keyword = false;
             bool has_underlay_keyword = read_material_keyword_property(
                     saved_material, "UNDERLAY_ON", &underlay_keyword);
@@ -8760,6 +8945,7 @@ void *ensure_translated_tmp_material(void *instance) {
             state.preserve_source_outline, bottom_status);
     store_translated_tmp_material(instance, material, active_asset);
     set_tmp_component_font_material(instance, material);
+    if (bottom_status) winrate_diagnostics::trace(winrate_diagnostics::Kind::Binding, "new", instance);
     uint64_t clones = g_tmp_material_clones.fetch_add(
             1, std::memory_order_relaxed) + 1;
     if (clones <= 20 || clones % 500 == 0) {
@@ -8835,6 +9021,8 @@ void sync_material_owners_after_mutation(
         void *active_shared_mat = invoke_object_getter(
                 g_tmp_get_shared_material_info, instance);
 
+        winrate_diagnostics::owner(instance, material, live_source_mat != material,
+                         is_bottom_battle_status_control(component_name, parent_name));
         if (special_now || dynamic_dialog_effect) {
             void *active_clone = find_special_clone_for_source(material);
             void *saved_translated = resolve_live_object(
@@ -9034,6 +9222,11 @@ void *translated_tmp_material(void *instance, void *requested_material) {
             if (requested_material != saved_translated &&
                 requested_material != bold_base &&
                 requested_material != regular_base) {
+                if (requested_material != state.source_material &&
+                    is_bottom_battle_status_control(component_name, parent_name)) {
+                    winrate_diagnostics::trace(winrate_diagnostics::Kind::Binding, "switch-before", instance,
+                                     requested_material);
+                }
                 MaterialVisualStyle updated_style =
                         read_material_visual_style(requested_material);
                 uintptr_t owner_handle = 0;
@@ -9072,6 +9265,7 @@ void replacement_tmp_set_shared_material(void *instance, void *material, const v
     }
     g_original_tmp_set_shared_material(
             instance, translated_tmp_material(instance, material), method);
+    winrate_diagnostics::bound(instance, material, "shared-bound");
 }
 
 void replacement_tmp_set_material(void *instance, void *material, const void *method) {
@@ -9081,6 +9275,7 @@ void replacement_tmp_set_material(void *instance, void *material, const void *me
     }
     g_original_tmp_set_material(
             instance, translated_tmp_material(instance, material), method);
+    winrate_diagnostics::bound(instance, material, "local-bound");
 }
 
 void handle_material_color_mutation(
@@ -9367,6 +9562,11 @@ void on_text_mat_setter_mutated_internal(
         }
         TmpComponentState state;
         if (!find_tmp_component_state(tmp, &state)) continue;
+        if (!state.battle_winrate_text.empty() &&
+            is_bottom_battle_status_control(read_unity_object_name(tmp), read_unity_parent_name(tmp))) {
+            winrate_diagnostics::trace(state.source_material == effective_mat ? winrate_diagnostics::Kind::Status :
+                             winrate_diagnostics::Kind::Anomaly, "setter-owner", tmp, effective_mat, orig_mat);
+        }
         uintptr_t owner_handle = state.instance_weak_handle;
         uintptr_t new_src_weak = state.source_material != effective_mat ?
                 create_weak_object_handle(effective_mat) : 0;
@@ -9535,6 +9735,9 @@ void replacement_tmp_set_text_color(
     if (updated) {
         const std::string component_name = read_unity_object_name(instance);
         const std::string parent_name = read_unity_parent_name(instance);
+        if (is_bottom_battle_status_control(component_name, parent_name)) {
+            winrate_diagnostics::trace(winrate_diagnostics::Kind::Vertex, "vertex", instance);
+        }
         if (is_battle_winrate_control(component_name, parent_name)) {
             uint64_t mutations =
                     g_battle_status_material_set_diagnostics.fetch_add(
@@ -9614,6 +9817,15 @@ void replacement_tmp_set_font(void *instance, void *font, const void *method) {
     }
 }
 
+// SkillViewText clears its text between lines of the same E.G.O. Restoring the
+// TMP font can itself replace the shared material with the font's default.
+bool is_skill_voice_effect(void *instance, const TmpComponentState &state) {
+    return state.preserve_special_effect &&
+           resolve_live_object(state.instance_weak_handle, instance) != nullptr &&
+           read_unity_object_name(instance) == "SkillViewText" &&
+           read_unity_parent_name(instance) == "[Image]Shadow";
+}
+
 void restore_tmp_component_state(void *instance) {
     TmpComponentState state;
     bool restore = false;
@@ -9626,6 +9838,18 @@ void restore_tmp_component_state(void *instance) {
     }
     pthread_mutex_unlock(&g_font_state_lock);
     if (!restore) return;
+    const bool skill_voice = is_skill_voice_effect(instance, state);
+    void *before_font = skill_voice ?
+            invoke_object_getter(g_tmp_get_shared_material_info, instance) : nullptr;
+    const bool own_clone = before_font != nullptr &&
+            resolve_live_object(state.translated_material_weak_handle,
+                                state.translated_material) == before_font;
+    // Keep a game-authored change (including a deliberate white material).
+    // Only unwrap the exact live clone that was bound for this component.
+    void *voice_candidate = own_clone ?
+            resolve_live_object(state.source_material_weak_handle, state.source_material) :
+            before_font;
+    ManagedObjectPin voice_pin(voice_candidate);
     // 组件会被列表复用；必须恢复字体、材质与全部排版约束，避免中文缩放泄漏到日文页面。
     void *original_font = resolve_live_object(state.font_weak_handle, state.font);
     if (g_tmp_set_font != nullptr && original_font != nullptr) {
@@ -9657,11 +9881,16 @@ void restore_tmp_component_state(void *instance) {
             ? current_shared
             : ((is_battle_dialog_tmp(instance) && saved_source != nullptr &&
                 is_unity_object_alive(saved_source)) ? saved_source : nullptr);
+    const bool use_voice_material = voice_pin.alive() &&
+            voice_candidate != cn_bold_base && voice_candidate != cn_regular_base &&
+            voice_candidate != state.translated_material &&
+            !is_chinese_special_material(voice_candidate);
+    if (use_voice_material) authoritative_dynamic_mat = voice_candidate;
     if (authoritative_dynamic_mat != nullptr) {
         // 保留两句 SetText 之间刚刚更新过配色的动态实例或 setter 权威源，并对齐
         // sharedMaterial 与 fontMaterial，避免用上一句缓存的旧材质覆写新状态。
-        ManagedObjectPin dyn_pin(authoritative_dynamic_mat);
-        if (dyn_pin.alive()) {
+        ManagedObjectPin dyn_pin(use_voice_material ? nullptr : authoritative_dynamic_mat);
+        if (use_voice_material ? voice_pin.alive() : dyn_pin.alive()) {
             if (g_original_tmp_set_shared_material != nullptr &&
                 g_tmp_set_shared_material_info != nullptr) {
                 g_original_tmp_set_shared_material(
@@ -9687,6 +9916,23 @@ void restore_tmp_component_state(void *instance) {
             if (source_material_pin.alive()) {
                 set_tmp_component_font_material(instance, saved_source);
             }
+        }
+    }
+    if (skill_voice) {
+        static std::atomic<uint64_t> samples{0};
+        const auto n = samples.fetch_add(1, std::memory_order_relaxed);
+        if (n < 32 || n % 100 == 0) {
+            void *bound = invoke_object_getter(g_tmp_get_shared_material_info, instance);
+            ManagedObjectPin bound_pin(bound);
+            float face[4] = {};
+            const bool color = bound_pin.alive() &&
+                    read_material_has_property(bound, "_FaceColor") &&
+                    read_material_color_property(bound, "_FaceColor", face);
+            LT_LOGI("[Battle324/Restore] tmp=%p path=%s before=%p postFont=%p source=%p"
+                    " bound=%p face=%d(%.3f,%.3f,%.3f,%.3f)",
+                    instance, !use_voice_material ? "fallback" : own_clone ? "source" : "game",
+                    before_font, current_shared, saved_source, bound, color,
+                    face[0], face[1], face[2], face[3]);
         }
     }
     if (state.has_line_spacing) {
@@ -10387,6 +10633,8 @@ void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_fon
             const std::string component_name = read_unity_object_name(instance);
             const std::string parent_name = read_unity_parent_name(instance);
             const bool ending_control = is_chapter10_ending_text(component_name, parent_name);
+            const bool trace_bottom = is_bottom_battle_status_control(component_name, parent_name);
+            winrate_diagnostics::text(instance, source, trace_bottom, true);
             const bool ending_prefix = ending_control && matches_ending_prefix(instance, source);
             const bool typewriter_source_continuation = ending_prefix ||
                     (has_pre_state && non_ascii_source && !has_japanese_kana &&
@@ -10582,6 +10830,7 @@ void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_fon
             if (display_length >= 0 && display_length <= 1024 * 1024) {
                 utf16_to_utf8(g_string_chars(replacement), display_length, &display_text);
             }
+            winrate_diagnostics::text(instance, display_text, trace_bottom, false);
             if (display_text.find("楔子事务所") != std::string::npos ||
                 display_text.find("快速突刺") != std::string::npos ||
                 display_text.find("闪光之枪") != std::string::npos ||
@@ -10739,8 +10988,12 @@ void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_fon
             }
             log_short_text_diagnostic(
                     "TMP", instance, managed_text, replacement, translated);
-            if (translated && ensure_tmp_font() && g_tmp_get_font != nullptr &&
-                g_tmp_set_font != nullptr) {
+            const bool identity_skill_title = !translated && current_font != nullptr &&
+                    !mirror_reward_ui &&
+                    needs_identity_skill_title_style(source, display_text, battle_skill_banner,
+                            battle_winrate_label, is_special_mat_control, has_japanese_kana);
+            if ((translated || identity_skill_title) && ensure_tmp_font() &&
+                g_tmp_get_font != nullptr && g_tmp_set_font != nullptr) {
                 if (!already_chinese) {
                     TmpComponentState source_state =
                             capture_tmp_component_state(
@@ -10936,6 +11189,7 @@ void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_fon
                     }
                 }
             }
+            winrate_diagnostics::submission(instance, "prepared");
             // Keep the raw prefix in the progression cache. Expand only at the final
             // submission, after font selection, even for already translated strings.
             if (translated && component_name == "[Text]Serif" && parent_name == "rect_texts" &&
@@ -11035,6 +11289,7 @@ void finalize_tmp_text(void *instance, void *managed_text, bool sync_ending_font
     if (is_battle_lyric_tmp(instance)) {
         return;
     }
+    winrate_diagnostics::submission(instance, "text-set");
     const bool promoted_rebuild = has_pending_tmp_rebuild(instance);
     if (!sync_ending_font && !is_translated_managed_string(managed_text) && !promoted_rebuild) {
         return;
@@ -11121,6 +11376,7 @@ void finalize_tmp_text(void *instance, void *managed_text, bool sync_ending_font
     // Reapply the full list after every translated submission so one word cannot
     // render with an outline on only the glyphs that landed in the first atlas.
     sync_translated_tmp_materials(instance, true);
+    winrate_diagnostics::submission(instance, "final");
     const bool tracked_mirror_result = false;
     if (g_string_length != nullptr && g_string_chars != nullptr && g_tmp_get_font != nullptr) {
         int32_t length = g_string_length(managed_text);
@@ -11512,6 +11768,7 @@ void invoke_tmp_char_text(
         original_char(instance, array, method);
     }
     if (sync_ending_font) finalize_tmp_text(instance, replacement, true);
+    winrate_diagnostics::submission(instance, "array-set");
 }
 
 void replacement_tmp_set_text_chars(

@@ -1,5 +1,8 @@
 package com.example.limbuszhcn.update
 
+import com.example.limbuszhcn.TaskProgress
+import com.example.limbuszhcn.TaskReporter
+
 import com.example.limbuszhcn.container.ContainerPatchInstaller
 import com.example.limbuszhcn.container.ContainerWorkspaceStorage
 import org.junit.Assert.assertEquals
@@ -290,7 +293,12 @@ class GeminiLangPackImporterTest {
         }
 
         // 手动通过本地导入入口导入 _Patch_ 包也应自动防手滑走增量合并
-        val merged = importer.importFromArchiveFile(patchZip, sourceLabel = "本地压缩包")
+        val updates = mutableListOf<TaskProgress>()
+        val merged = TaskReporter.observe({ updates.add(it) }) {
+            importer.importFromArchiveFile(patchZip, sourceLabel = "本地压缩包")
+        }
+        assertEquals(3L, updates.last { it.stage == "正在解压汉化文件" }.completed)
+        assertEquals(1f, updates.last { it.stage == "正在合并增量补丁" }.fraction)
         assertTrue(merged.isIncrementalMerge)
         assertEquals(2, merged.mergedJsonCount)
         assertEquals("2026112601", merged.previousVersion)

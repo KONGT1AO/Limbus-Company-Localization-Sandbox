@@ -1,5 +1,8 @@
 package com.example.limbuszhcn.update
 
+import com.example.limbuszhcn.TaskProgress
+import com.example.limbuszhcn.TaskReporter
+
 import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry
 import org.apache.commons.compress.archivers.sevenz.SevenZOutputFile
 import org.junit.Assert.assertEquals
@@ -55,13 +58,19 @@ class TranslationUpdateManagerTest {
         )
         val manager = TranslationUpdateManager(transport = transport)
 
-        val result = manager.installFromGitHub(
-            InstallGitHubReleaseRequest(
-                releaseUrl = "https://github.com/LocalizeLimbusCompany/LocalizeLimbusCompany/releases",
-                downloadCacheRoot = workDir.resolve("downloads"),
-                patchCacheRoot = workDir.resolve("patch-cache")
+        val events = mutableListOf<TaskProgress>()
+        val result = TaskReporter.observe({ events.add(it) }) {
+            manager.installFromGitHub(
+                InstallGitHubReleaseRequest(
+                    releaseUrl = "https://github.com/LocalizeLimbusCompany/LocalizeLimbusCompany/releases",
+                    downloadCacheRoot = workDir.resolve("downloads"),
+                    patchCacheRoot = workDir.resolve("patch-cache")
+                )
             )
-        )
+        }
+        assertEquals(archiveBytes.size.toLong(), events.last { it.unit == "B" }.completed)
+        assertEquals(1f, events.last { it.unit == "B" }.fraction)
+        assertTrue(events.any { it.stage == "正在解压汉化文件" && it.completed > 0 })
 
         assertEquals(2026050702L, result.manifest.archiveVersion)
         assertEquals(1, result.manifest.extractedFileCount)
