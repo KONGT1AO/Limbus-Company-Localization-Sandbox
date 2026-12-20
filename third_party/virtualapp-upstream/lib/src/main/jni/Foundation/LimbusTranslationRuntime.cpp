@@ -139,6 +139,12 @@ std::vector<TranslatedStringOrigin> g_translated_origin_slots;
 std::vector<size_t> g_free_translated_origin_slots;
 size_t g_translated_origin_cursor = 0;
 std::unordered_map<void *, uintptr_t> g_translated_string_origins;
+struct LoadingHintStyle {
+    bool active = false;
+    bool has_spacing = false;
+    float original_spacing = 0.0f;
+};
+
 struct TmpComponentState {
     uintptr_t instance_weak_handle = 0;
     void *font = nullptr;
@@ -183,6 +189,7 @@ struct TmpComponentState {
     void *translated_material_font = nullptr;
     uintptr_t translated_material_font_weak_handle = 0;
     bool use_regular_title_font = false;
+    LoadingHintStyle loading_hint;
     bool use_battle_winrate_bold = false;
     bool preserve_source_outline = false;
     bool preserve_special_effect = false;
@@ -410,6 +417,8 @@ const void *g_tmp_get_shared_material_info = nullptr;
 const void *g_tmp_set_shared_material_info = nullptr;
 const void *g_tmp_get_line_spacing_info = nullptr;
 const void *g_tmp_set_line_spacing_info = nullptr;
+const void *g_tmp_get_character_spacing_info = nullptr;
+const void *g_tmp_set_character_spacing_info = nullptr;
 const void *g_tmp_get_font_size_info = nullptr;
 const void *g_tmp_set_font_size_info = nullptr;
 const void *g_tmp_get_font_size_min_info = nullptr;
@@ -5167,11 +5176,32 @@ float material_effect_ratio(
     return source_scale / target_scale;
 }
 
+// Unit information can bind its title preset after set_text, then reuse the
+// same TMP object for a different preset. Always inspect the live source.
+bool should_inherit_info_title_underlay(
+        const std::string &component, const std::string &parent,
+        void *source, const MaterialVisualStyle &style) {
+    if (component != "[Text]Name" || parent != "Prefab_UnitInfoPersonalityNameTag" ||
+        source == nullptr || !style.has_underlay_color || style.underlay_color[3] <= 0.001f ||
+        !style.has_face_color || style.face_color[3] <= 0.001f ||
+        std::max({style.face_color[0], style.face_color[1], style.face_color[2]}) >= 0.5f) {
+        return false;
+    }
+    const std::string name = read_unity_object_name(source);
+    if (name != "Corporate-Logo-Bold-ver2 SDF informationTitlePlayer" &&
+        name != "Corporate-Logo-Bold-ver2 SDF informationTitlePlayer (Instance)") {
+        return false;
+    }
+    bool enabled = false;
+    return read_material_keyword_property(source, "UNDERLAY_ON", &enabled) && enabled;
+}
+
 void apply_material_visual_style(
         void *material, const MaterialVisualStyle &style,
         float face_dilate = limbus_text_layout::kChineseFaceDilate,
         bool preserve_source_outline = false,
-        bool exact_source_style = false) {
+        bool exact_source_style = false,
+        bool inherit_title_underlay = false) {
     if (material == nullptr) return;
     // Battle state materials are cloned from the source material and keep its
     // complete shader configuration. Only _MainTex is replaced with the
@@ -5290,7 +5320,8 @@ void apply_material_visual_style(
         const float black_underlay[4] = {
                 0.0f, 0.0f, 0.0f, limbus_text_layout::kChineseUnderlayAlpha
         };
-        write_material_color_property(material, "_UnderlayColor", black_underlay);
+        write_material_color_property(material, "_UnderlayColor",
+                inherit_title_underlay ? style.underlay_color : black_underlay);
         write_material_keyword_property(material, "UNDERLAY_ON", true);
         write_material_keyword_property(material, "UNDERLAY_OFF", false);
     }
@@ -7930,7 +7961,9 @@ void sync_translated_tmp_materials(void *instance, bool force = false) {
     if (mirror_reward_sync) {
         return;
     }
-    const bool is_battle_control_sync = top_status || bottom_status ||
+    const bool inherit_title_underlay = should_inherit_info_title_underlay(
+            component_name, parent_name, live_source_mat, state.source_material_style);
+    const bool is_battle_control_sync = top_status || bottom_status || inherit_title_underlay ||
             is_battle_skill_banner_control(component_name, parent_name) ||
             is_battle_winrate_control(component_name, parent_name) ||
             state.preserve_source_outline || state.use_regular_title_font ||
@@ -7949,10 +7982,9 @@ void sync_translated_tmp_materials(void *instance, bool force = false) {
         int32_t styled = 0;
         void *active_asset = g_tmp_get_font == nullptr ? nullptr :
                 g_tmp_get_font(instance, g_tmp_get_font_info);
-        const float face_dilate =
-                (active_asset != nullptr && active_asset == g_tmp_regular_font_asset)
-                ? limbus_text_layout::kChineseBattleSkillBannerFaceDilate
-                : limbus_text_layout::kChineseFaceDilate;
+        const float face_dilate = limbus_text_layout::translated_face_dilate(
+                active_asset != nullptr && active_asset == g_tmp_regular_font_asset,
+                state.loading_hint.active);
         for (int32_t index = 0; index < count; ++index) {
             void *material = read_collection_item(materials, index);
             if (material == nullptr) continue;
@@ -7961,7 +7993,7 @@ void sync_translated_tmp_materials(void *instance, bool force = false) {
             if (is_battle_control_sync) {
                 apply_material_visual_style(
                         material, state.source_material_style, face_dilate,
-                        state.preserve_source_outline, bottom_status);
+                        state.preserve_source_outline, bottom_status, inherit_title_underlay);
             } else {
                 apply_chinese_material_underlay(material, false);
             }
@@ -8570,6 +8602,26 @@ bool is_loading_screen_hint_title(const std::string &display_text) {
     return display_text == "战斗小贴士";
 }
 
+LoadingHintStyle capture_loading_hint_style(void *instance, bool active) {
+    LoadingHintStyle hint;
+    hint.active = active;
+    hint.has_spacing = active && g_tmp_set_character_spacing_info != nullptr &&
+            invoke_float_getter(g_tmp_get_character_spacing_info, instance, &hint.original_spacing) &&
+            std::isfinite(hint.original_spacing);
+    return hint;
+}
+
+// A TMP object can be reused without switching fonts. Undo only our own
+// adjustment, leaving any subsequent game-authored spacing change intact.
+void restore_loading_hint_spacing(void *instance, const LoadingHintStyle &hint) {
+    float current = 0.0f;
+    if (hint.has_spacing &&
+        invoke_float_getter(g_tmp_get_character_spacing_info, instance, &current) &&
+        current == hint.original_spacing + limbus_text_layout::kLoadingHintExtraSpacing) {
+        invoke_float_setter(g_tmp_set_character_spacing_info, instance, hint.original_spacing);
+    }
+}
+
 bool is_battle_winrate_text_value(const std::string &display_text) {
     static const char *const values[] = {
             // Chinese runtime values.
@@ -8822,6 +8874,8 @@ void *ensure_translated_tmp_material(void *instance) {
 
     void *live_source_mat = resolve_live_object(
             state.source_material_weak_handle, state.source_material);
+    const bool inherit_title_underlay = should_inherit_info_title_underlay(
+            component_name, parent_name, live_source_mat, state.source_material_style);
     if (live_source_mat == nullptr) {
         live_source_mat = resolve_live_object(
                 state.shared_material_weak_handle, state.shared_material);
@@ -8859,7 +8913,7 @@ void *ensure_translated_tmp_material(void *instance) {
     }
 
     const bool mirror_reward = is_mirror_dungeon_reward_control(component_name, parent_name);
-    const bool is_battle_control = top_status || bottom_status ||
+    const bool is_battle_control = top_status || bottom_status || inherit_title_underlay ||
             is_battle_skill_banner_control(component_name, parent_name) ||
             is_battle_winrate_control(component_name, parent_name) ||
             state.preserve_source_outline || state.use_regular_title_font ||
@@ -8869,10 +8923,8 @@ void *ensure_translated_tmp_material(void *instance) {
         clear_translated_tmp_material_binding(instance, base_mat);
         return base_mat;
     }
-    const float face_dilate =
-            active_asset == g_tmp_regular_font_asset
-            ? limbus_text_layout::kChineseBattleSkillBannerFaceDilate
-            : limbus_text_layout::kChineseFaceDilate;
+    const float face_dilate = limbus_text_layout::translated_face_dilate(
+            active_asset == g_tmp_regular_font_asset, state.loading_hint.active);
     void *saved_material = resolve_live_object(
             state.translated_material_weak_handle, state.translated_material);
     void *saved_font = resolve_live_object(
@@ -8883,7 +8935,7 @@ void *ensure_translated_tmp_material(void *instance) {
         if (material_pin.alive()) {
             apply_material_visual_style(
                     saved_material, state.source_material_style, face_dilate,
-                    state.preserve_source_outline, bottom_status);
+                    state.preserve_source_outline, bottom_status, inherit_title_underlay);
             // ForceMeshUpdate/SetMaterialDirty may rebind the component back to
             // the font asset's shared material after the clone was first stored.
             // Re-assigning the cached clone is required; styling an unbound
@@ -8942,7 +8994,7 @@ void *ensure_translated_tmp_material(void *instance) {
     }
     apply_material_visual_style(
             material, state.source_material_style, face_dilate,
-            state.preserve_source_outline, bottom_status);
+            state.preserve_source_outline, bottom_status, inherit_title_underlay);
     store_translated_tmp_material(instance, material, active_asset);
     set_tmp_component_font_material(instance, material);
     if (bottom_status) winrate_diagnostics::trace(winrate_diagnostics::Kind::Binding, "new", instance);
@@ -10095,6 +10147,11 @@ bool apply_translated_tmp_style(void *instance, void *managed_text,
         return false;
     }
 
+    const bool loading_hint_title = is_loading_screen_hint_title(text);
+    if (loading_hint_title && state.loading_hint.has_spacing) {
+        invoke_float_setter(g_tmp_set_character_spacing_info, instance,
+                state.loading_hint.original_spacing + limbus_text_layout::kLoadingHintExtraSpacing);
+    }
     if (!state.has_font_size || state.font_size <= 0.0f) return false;
 
     size_t visible_length = count_visible_codepoints(text);
@@ -10108,7 +10165,6 @@ bool apply_translated_tmp_style(void *instance, void *managed_text,
             (!rect.valid || rect.height <= 100.0f);
     bool hint_title = !mirror_reward && rect.valid && rect.width >= 400.0f && rect.height <= 100.0f &&
             (component_name == "Text_HintTitle");
-    bool loading_hint_title = is_loading_screen_hint_title(text);
     bool battle_winrate_label = is_battle_winrate_control(component_name, parent_name, text);
     bool skill_title = battle_banner_title || hint_title;
     bool use_regular_style = skill_title || loading_hint_title;
@@ -10625,6 +10681,9 @@ void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_fon
             utf16_to_utf8(g_string_chars(managed_text), length, &source)) {
             TmpComponentState pre_state;
             const bool has_pre_state = find_tmp_component_state(instance, &pre_state);
+            if (has_pre_state && pre_state.loading_hint.has_spacing) {
+                restore_loading_hint_spacing(instance, pre_state.loading_hint);
+            }
             const bool has_japanese_kana = contains_japanese_kana(source);
             const bool non_ascii_source = contains_non_ascii_utf8(source);
             const bool special_cjk_continuation =
@@ -10994,6 +11053,7 @@ void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_fon
                             battle_winrate_label, is_special_mat_control, has_japanese_kana);
             if ((translated || identity_skill_title) && ensure_tmp_font() &&
                 g_tmp_get_font != nullptr && g_tmp_set_font != nullptr) {
+                const auto loading_hint = capture_loading_hint_style(instance, loading_hint_title);
                 if (!already_chinese) {
                     TmpComponentState source_state =
                             capture_tmp_component_state(
@@ -11010,6 +11070,7 @@ void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_fon
                     auto saved_state = g_original_tmp_states.find(instance);
                     if (saved_state != g_original_tmp_states.end()) {
                         saved_state->second.use_regular_title_font = regular_styled_control;
+                        saved_state->second.loading_hint = loading_hint;
                         saved_state->second.use_battle_winrate_bold = battle_winrate_label;
                         saved_state->second.preserve_source_outline = battle_winrate_label;
                         saved_state->second.preserve_special_effect =
@@ -11096,6 +11157,7 @@ void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_fon
                     auto saved_state = g_original_tmp_states.find(instance);
                     if (saved_state != g_original_tmp_states.end()) {
                         saved_state->second.use_regular_title_font = regular_styled_control;
+                        saved_state->second.loading_hint = loading_hint;
                         saved_state->second.use_battle_winrate_bold = battle_winrate_label;
                         saved_state->second.preserve_source_outline = battle_winrate_label;
                         saved_state->second.known_text_kind =
@@ -13818,6 +13880,10 @@ bool report_il2cpp_resolver(const MappedElfResolver &resolver, bool query_domain
         g_tmp_set_shared_material_info = tmp_set_shared_material_method;
         g_tmp_get_line_spacing_info = tmp_get_line_spacing_method;
         g_tmp_set_line_spacing_info = tmp_set_line_spacing_method;
+        g_tmp_get_character_spacing_info = tmp_text_class == nullptr ? nullptr :
+                class_get_method_from_name(tmp_text_class, "get_characterSpacing", 0);
+        g_tmp_set_character_spacing_info = tmp_text_class == nullptr ? nullptr :
+                class_get_method_from_name(tmp_text_class, "set_characterSpacing", 1);
         g_tmp_get_font_size_info = tmp_get_font_size_method;
         g_tmp_set_font_size_info = tmp_set_font_size_method;
         g_tmp_get_font_size_min_info = tmp_get_font_size_min_method;

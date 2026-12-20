@@ -12,6 +12,16 @@ constexpr float kChineseFaceDilate = 0.0f;
 // 战斗技能标题使用 Regular 字形并施加适度正膨胀（约 Medium/SemiBold 字重），
 // 避免纯 Regular 过细发虚，同时防止 Bold + 合成粗体造成多笔画字糊连。
 constexpr float kChineseBattleSkillBannerFaceDilate = 0.14f;
+// The loading caption is denser than skill banners. TMP characterSpacing
+// is expressed in hundredths of an em and is additive to the game's value.
+constexpr float kLoadingHintFaceDilate = 0.04f;
+constexpr float kLoadingHintExtraSpacing = 5.0f;
+
+inline constexpr float translated_face_dilate(bool regular_font, bool loading_hint) {
+    if (!regular_font) return kChineseFaceDilate;
+    return loading_hint ? kLoadingHintFaceDilate : kChineseBattleSkillBannerFaceDilate;
+}
+
 // 战斗状态文字必须继承源材质的描边开关、颜色和宽度，不能按状态名称猜测配色。
 // 中文 SDF 图集密度不同，只对源描边宽度做统一缩放；源材质没有描边时保持关闭。
 constexpr float kChineseBattleWinRateOutlineScale = 0.45f;
