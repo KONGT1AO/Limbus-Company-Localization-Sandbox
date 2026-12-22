@@ -1257,12 +1257,16 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onLaunchGameClick = {
+                        PersistentDiagnosticLog.info("Launch344", "game button running=$gameRunning")
                         if (gameRunning) {
                             suppressPendingIconApplyOnNextStop = true
                             Thread {
                                 val resumed = runCatching {
                                     containerRuntime.resumeGameTask()
+                                }.onFailure {
+                                    PersistentDiagnosticLog.warn("Launch344", "return to game failed", it)
                                 }.getOrDefault(false)
+                                PersistentDiagnosticLog.info("Launch344", "return to game submitted=$resumed")
                                 if (!resumed) {
                                     suppressPendingIconApplyOnNextStop = false
                                 }
@@ -1282,6 +1286,7 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     onRestartGameClick = {
+                        PersistentDiagnosticLog.info("Launch344", "restart button running=$gameRunning")
                         runTask("正在重新启动并校验游戏环境...", TaskKind.Restart) {
                             launchGameWithChecks(forceRestart = true)
                         }

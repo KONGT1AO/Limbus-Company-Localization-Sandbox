@@ -10,6 +10,7 @@ import android.util.Log
 import java.io.File
 import java.util.zip.ZipFile
 import com.example.limbuszhcn.gamefs.GameResourceTransfer
+import com.example.limbuszhcn.PersistentDiagnosticLog
 import com.lody.virtual.client.hook.delegate.LimbusGameSessionTracker
 
 internal enum class VirtualGameLaunchAction {
@@ -175,7 +176,7 @@ class VirtualAppContainerRuntime(
      */
     override fun launchGame() {
         if (isGameRunning()) {
-            Log.i(TAG, "launchGame requested while game is already running; resuming existing task")
+            PersistentDiagnosticLog.info("Launch344", "launchGame requested while running, trying resume")
             if (resumeGameTask()) {
                 return
             }
@@ -290,6 +291,9 @@ private class VirtualAppReflectionBridge(
         val gameRunning = isGameRunning(packageName)
         val hasExistingTask = findExistingGameTask(packageName) != null
         val action = selectVirtualGameLaunchAction(gameRunning, hasExistingTask)
+        PersistentDiagnosticLog.info(
+            "Launch344", "launch running=$gameRunning existingTask=$hasExistingTask action=$action"
+        )
         if (action == VirtualGameLaunchAction.RESUME_EXISTING) {
             if (resumeExistingGameTask(packageName)) {
                 return
@@ -308,6 +312,7 @@ private class VirtualAppReflectionBridge(
         requireGameLaunchIntent(intent, packageName)
         startVirtualActivity(intent, packageName)
         val verified = waitForGameProcess(packageName, timeoutMillis = 2000L)
+        PersistentDiagnosticLog.info("Launch344", "process check running=$verified")
         Log.i(
             TAG,
             "VirtualApp launch verification package=$packageName running=$verified " +
@@ -378,10 +383,11 @@ private class VirtualAppReflectionBridge(
 
     fun resumeExistingGameTask(packageName: String): Boolean {
         if (!isGameRunning(packageName)) {
-            Log.w(TAG, "resumeExistingGameTask: game process not alive for $packageName")
+            PersistentDiagnosticLog.warn("Launch344", "resume skipped, game process not alive")
             return false
         }
         val existingTask = findExistingGameTask(packageName)
+        PersistentDiagnosticLog.info("Launch344", "resume existingTask=${existingTask != null}")
         if (existingTask != null) {
             val moved = runCatching {
                 existingTask.moveToFront()
@@ -389,7 +395,7 @@ private class VirtualAppReflectionBridge(
             }.onFailure { error ->
                 Log.w(TAG, "Unable to moveToFront for existing VirtualApp game task package=$packageName", error)
             }.getOrDefault(false)
-            Log.i(TAG, "resumeExistingGameTask moveToFront result=$moved package=$packageName")
+            PersistentDiagnosticLog.info("Launch344", "resume moveToFront result=$moved")
             if (moved) return true
         }
 
@@ -406,9 +412,11 @@ private class VirtualAppReflectionBridge(
                         android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP
                 )
                 startVirtualActivity(intent, packageName)
-                Log.i(TAG, "resumeExistingGameTask fallback intent reorder to front package=$packageName")
+                PersistentDiagnosticLog.info("Launch344", "resume fallback intent submitted")
                 true
             } else false
+        }.onFailure {
+            PersistentDiagnosticLog.warn("Launch344", "resume fallback failed", it)
         }.getOrDefault(false)
     }
 

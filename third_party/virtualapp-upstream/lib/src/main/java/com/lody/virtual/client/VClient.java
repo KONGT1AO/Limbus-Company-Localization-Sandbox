@@ -551,6 +551,40 @@ public final class VClient extends IVClient.Stub {
     }
 
 
+    private static boolean readableApk(String path) {
+        if (path == null) return false;
+        File file = new File(path);
+        return file.isFile() && file.canRead() && file.length() > 0;
+    }
+
+    private Application createGameApplicationWithDiagnostics(Object loadedApk, ApplicationInfo info) {
+        try {
+            String[] splits = info.splitSourceDirs;
+            int readable = 0;
+            if (splits != null) {
+                for (String split : splits) if (readableApk(split)) readable++;
+            }
+            ContainerDiagnosticLog.info("Launch344", "makeApplication begin baseReadable="
+                    + readableApk(info.sourceDir) + " splitsReadable=" + readable + "/"
+                    + (splits == null ? 0 : splits.length));
+        } catch (RuntimeException e) {
+            ContainerDiagnosticLog.warn("Launch344", "APK metadata unavailable", e);
+        }
+        // RefMethod.call 只把原异常打印到 logcat。这里同步保存原始原因，保持原有失败返回值。
+        Application application;
+        try {
+            application = LoadedApk.makeApplication.callWithException(loadedApk, false, null);
+        } catch (Throwable cause) {
+            ContainerDiagnosticLog.error("Launch344", "makeApplication threw "
+                    + cause.getClass().getName(), cause);
+            return null;
+        }
+        if (application == null) {
+            ContainerDiagnosticLog.warn("Launch344", "makeApplication returned null without exception");
+        }
+        return application;
+    }
+
     private void bindApplicationNoCheck(String packageName, String processName) {
         if (isAppRunning()) {
             return;
@@ -896,7 +930,11 @@ public final class VClient extends IVClient.Stub {
                 limbusScanner.start();
             }
             try {
-                mInitialApplication = LoadedApk.makeApplication.call(data.info, false, null);
+                if (LIMBUS_PACKAGE_NAME.equals(packageName)) {
+                    mInitialApplication = createGameApplicationWithDiagnostics(data.info, data.appInfo);
+                } else {
+                    mInitialApplication = LoadedApk.makeApplication.call(data.info, false, null);
+                }
             } finally {
                 if (limbusScannerRunning != null) {
                     limbusScannerRunning.set(false);
@@ -905,8 +943,10 @@ public final class VClient extends IVClient.Stub {
                     limbusScanner.interrupt();
                 }
             }
-            ContainerDiagnosticLog.info("LimbusVA", "VClient.bindApplication makeApplication success package="
-                    + packageName + " app=" + mInitialApplication);
+            if (!LIMBUS_PACKAGE_NAME.equals(packageName) || mInitialApplication != null) {
+                ContainerDiagnosticLog.info("LimbusVA", "VClient.bindApplication makeApplication success package="
+                        + packageName + " app=" + mInitialApplication);
+            }
             if (limbusAppSealing) {
                 NativeEngine.scanLimbusNativeSyscalls(scannerNativeLibDir);
                 startLimbusAppSealingPatchMaintainer();
@@ -955,6 +995,9 @@ public final class VClient extends IVClient.Stub {
         try {
             Log.i("LimbusVA", "VClient.bindApplication before callApplicationOnCreate app=" + mInitialApplication);
             mInstrumentation.callApplicationOnCreate(mInitialApplication);
+            if (LIMBUS_PACKAGE_NAME.equals(packageName)) {
+                ContainerDiagnosticLog.info("Launch344", "Application.onCreate completed");
+            }
             Log.i("LimbusVA", "VClient.bindApplication after callApplicationOnCreate app=" + mInitialApplication);
             if (limbusAppSealing
                     && packageName.equals(processName)
@@ -983,6 +1026,9 @@ public final class VClient extends IVClient.Stub {
             }
         } catch (Exception e) {
             Log.e("LimbusVA", "VClient.bindApplication callApplicationOnCreate failed", e);
+            if (LIMBUS_PACKAGE_NAME.equals(packageName)) {
+                ContainerDiagnosticLog.error("Launch344", "Application.onCreate failed", e);
+            }
             if (!mInstrumentation.onException(mInitialApplication, e)) {
                 throw new RuntimeException("Unable to create application " + data.appInfo.name + ": " + e.toString(), e);
             }
@@ -992,6 +1038,8 @@ public final class VClient extends IVClient.Stub {
             @Override
             public void onActivityCreated(Activity activity, Bundle bundle) {
                 if (LIMBUS_PACKAGE_NAME.equals(activity.getPackageName())) {
+                    ContainerDiagnosticLog.info("Launch344", "Activity created class="
+                            + activity.getClass().getName() + " task=" + activity.getTaskId());
                     ClientConfig config = getClientConfig();
                     int vpid = config != null ? config.vpid : 0;
                     com.lody.virtual.client.hook.delegate.LimbusGameSessionTracker.get().onActivityCreated(activity, vpid);
@@ -1016,6 +1064,8 @@ public final class VClient extends IVClient.Stub {
                     ClientConfig config = getClientConfig();
                     int vpid = config != null ? config.vpid : 0;
                     com.lody.virtual.client.hook.delegate.LimbusGameSessionTracker.get().onActivityResumed(activity, vpid);
+                    ContainerDiagnosticLog.info("Launch344", "Activity resumed class="
+                            + activity.getClass().getName() + " task=" + activity.getTaskId());
                     requestLimbusGameGuard(activity);
                     return;
                 }

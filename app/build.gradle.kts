@@ -20,7 +20,7 @@ android {
         applicationId = "io.limbuspe.box"
         minSdk = 26
         targetSdk = 35
-        versionCode = 335
+        versionCode = 344
         versionName = "1.1.3"
 
         ndk {
