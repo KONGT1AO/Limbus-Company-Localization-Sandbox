@@ -66,6 +66,11 @@ internal class DebugLogExporter(private val context: Context) {
                     }.redactedAndBounded(MAX_PERSISTENT_LOG_BYTES)
                     zip.writeText("persistent/${logFile.name}", content)
                 }
+            // These files have their own rotation and must not compete for the
+            // generic runtime log slots or be truncated at 768 KiB.
+            exportNativeTraces(File(context.noBackupFilesDir, "diagnostics")) { name, body ->
+                zip.writeText("persistent/$name", body)
+            }
             // The native SIGSEGV guard writes PC/LR/thread/module context here.
             // Keep this separate from the UID-filtered logcat buffer so a fault
             // that terminates the process before logcat is flushed is still
@@ -457,6 +462,7 @@ internal class DebugLogExporter(private val context: Context) {
             Limbus Company 汉化器 Issue 诊断包
 
             内容：可复制的 Issue 模板、设备兼容信息、应用内滚动日志、本应用 UID 的近期日志、独立 crash buffer、历史进程退出原因，以及脱敏的 ANR 文本或原生 tombstone protobuf。
+            战斗状态字体记录在 persistent/font353.log，轮转前一份为 persistent/font353.previous.log，仅在有记录时附带。
             不包含：游戏资源、存档、PlayerPrefs、汉化渠道地址、Token 或账号配置。
             文本已经过自动脱敏，但公开上传前仍建议自行检查内容。
             提示：仍在运行的卡死进程可能尚无历史退出记录；trace 是否保留由 Android 决定，缺失原因见 process-exits.txt。
@@ -483,6 +489,13 @@ private fun InputStream.readBounded(limit: Int): ByteArray {
         output.write("\n[truncated]\n".toByteArray(Charsets.UTF_8))
     }
     return output.toByteArray()
+}
+
+internal fun exportNativeTraces(directory: File, write: (String, String) -> Unit) {
+    for (name in listOf("ego337.previous.log", "ego337.log", "font353.previous.log", "font353.log")) {
+        val file = File(directory, name)
+        if (file.isFile) write(name, readOptionalDiagnosticFile(file, 1024 * 1024))
+    }
 }
 
 /** Reads an app-private runtime diagnostic without failing the whole export if it is absent. */
@@ -576,6 +589,8 @@ internal fun ByteArray.redactedBinaryCopy(): ByteArray {
 internal fun String.redactedAndBounded(maxBytes: Int): String {
     if (maxBytes <= 0) return ""
     var value = this
+    value = GOOGLE_LOGIN_URL.replace(value, "<redacted-login-url>")
+    value = ENCODED_EMAIL.replace(value, "<redacted-email>")
     value = URL_CREDENTIAL.replace(value) { match -> "${match.groupValues[1]}<redacted>@" }
     value = CREDENTIAL_FIELD.replace(value) { match -> "${match.groupValues[1]}<redacted>" }
     value = FIREBASE_USER.replace(value) { match ->
@@ -607,9 +622,14 @@ private val CREDENTIAL_FIELD = Regex(
 private val JWT_VALUE = Regex("(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{16,}\\.[A-Za-z0-9_-]{16,}\\.[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])")
 private val EMAIL_ADDRESS = Regex("(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}(?![A-Za-z0-9.-])")
 private val FIREBASE_USER = Regex("(about\\s+user\\s*\\(\\s*)[^)\\r\\n]+(\\s*\\))", RegexOption.IGNORE_CASE)
+// Also cover old WebView logs, form encoding and a URL nested in another URL.
+private val GOOGLE_LOGIN_URL = Regex("""https?://accounts[.]google[.]com(?=[/?#])[^\s"'<>]+""", RegexOption.IGNORE_CASE)
+private val ENCODED_EMAIL = Regex("""(?<![a-z0-9._%+-])[a-z0-9._%+-]{1,256}%(?:25)?40[a-z0-9._%+-]{1,512}""", RegexOption.IGNORE_CASE)
 private val PRINTABLE_ASCII_RANGE = 0x20..0x7e
 private const val REDACTED_BINARY_BYTE: Byte = 0x2a
 private val BINARY_SENSITIVE_PATTERNS = listOf(
+    GOOGLE_LOGIN_URL,
+    ENCODED_EMAIL,
     URL_CREDENTIAL,
     CREDENTIAL_FIELD,
     FIREBASE_USER,

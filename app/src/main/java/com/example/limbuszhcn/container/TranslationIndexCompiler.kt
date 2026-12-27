@@ -224,6 +224,16 @@ internal class TranslationIndexCompiler {
             }
         }
         val bySource = effectiveRecords.groupBy(TranslationIndexRecord::source)
+        // Reserved metadata, never an object ID. Keep the table provenance lost by
+        // ordinary context keys. A translated title that is itself an original
+        // in another record must still go through normal source lookup.
+        effectiveRecords.asSequence()
+            .filter { it.field == "name" && MIRROR_THEME_FILE.matches(normalizedResourceFileName(it.path)) }
+            .map { it.translation.trim() }
+            .filter { it.isNotEmpty() && it !in bySource && it !in identityVotes }
+            .distinct().sorted().forEach { title ->
+                context["@mirror-theme\u001f$title"] = title
+            }
         effectiveRecords.mapNotNull { record ->
             record.contextKey()?.let { key -> key to record }
         }.groupBy({ it.first }, { it.second }).toSortedMap().forEach { (key, occurrences) ->
@@ -649,6 +659,8 @@ internal class TranslationIndexCompiler {
         return LEGACY_KEYWORD_RESTORE_FILE_PREFIXES.any { prefix -> fileName.startsWith(prefix) }
     }
 
+    private val MIRROR_THEME_FILE = Regex("""mirrordungeontheme(?:-\d+)?\.json""")
+
     private fun normalizedResourceFileName(path: String): String =
         path.replace('\\', '/')
             .substringAfterLast('/')
@@ -1022,7 +1034,7 @@ internal class TranslationIndexStore(private val root: Path) {
         /**
          * 索引布局或选择策略变化时递增，启动前可据此强制重建旧缓存。
          */
-        internal const val COMPILER_VERSION = "homograph-hangul-guard-v7"
+        internal const val COMPILER_VERSION = "mirror-theme-guard-v8"
         private val INDEX_MAGIC = byteArrayOf('L'.code.toByte(), 'Z'.code.toByte(), 'T'.code.toByte(), 'I'.code.toByte(), '1'.code.toByte(), 0)
     }
 }

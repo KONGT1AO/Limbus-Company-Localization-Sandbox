@@ -1,5 +1,6 @@
 package com.example.limbuszhcn.update
 
+import com.example.limbuszhcn.ProgressPhase
 import com.example.limbuszhcn.TaskReporter
 
 import android.content.SharedPreferences
@@ -127,7 +128,7 @@ internal class MultiSourceGitHubClient(
         destinationDirectory.createDirectories()
         val safeFileName = sanitizeDownloadFileName(release.assetName)
         val finalFile = destinationDirectory.resolve(safeFileName)
-        TaskReporter.stage("正在检查本地缓存")
+        TaskReporter.stage(ProgressPhase.Cache)
         if (finalFile.exists() && release.sha256 != null && finalFile.sha256() == release.sha256) {
             return DownloadResult(finalFile, fromCache = true)
         }
@@ -141,7 +142,8 @@ internal class MultiSourceGitHubClient(
         repeat(maxAttempts) { attempt ->
             try {
                 tempFile.deleteIfExists()
-                TaskReporter.stage(if (attempt == 0) "正在连接下载源" else "正在重试下载（第 ${attempt + 1} 次）")
+                if (attempt == 0) TaskReporter.stage(ProgressPhase.Connect)
+                else TaskReporter.stage(ProgressPhase.Retry, "正在重试下载（第 ${attempt + 1} 次）")
                 val response = transport.execute(
                     MultiSourceHttpRequest(
                         url = validatedUrl,
@@ -164,7 +166,7 @@ internal class MultiSourceGitHubClient(
                     throw DownloadValidationException("远端归档体积超出安全限制")
                 }
                 val (writtenBytes, actualSha256) = copyAndDigest(response, tempFile, maxBytes, release.sizeBytes)
-                TaskReporter.stage("正在校验下载文件")
+                TaskReporter.stage(ProgressPhase.Verify)
                 if (response.contentLength > 0 && writtenBytes != response.contentLength) {
                     throw DownloadValidationException(
                         "归档大小校验失败：期望 ${response.contentLength} 字节，实际 $writtenBytes 字节"

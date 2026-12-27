@@ -382,6 +382,10 @@ public class VActivityManagerService extends IActivityManager.Stub {
         mActivityStack.onActivityFinish(userId, token);
     }
 
+    public boolean hasGoogleAuthActivity(int userId) {
+        return mActivityStack.hasGoogleAuthActivity(userId);
+    }
+
     @Override
     public AppTaskInfo getTaskInfo(int taskId) {
         return mActivityStack.getTaskInfo(taskId);

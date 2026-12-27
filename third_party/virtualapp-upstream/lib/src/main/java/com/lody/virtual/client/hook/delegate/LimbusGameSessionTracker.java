@@ -1,11 +1,15 @@
 package com.lody.virtual.client.hook.delegate;
 
 import android.app.Activity;
+import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
 import android.os.Process;
+import android.os.SystemClock;
 import android.util.Log;
 
 import com.lody.virtual.client.core.VirtualCore;
+import com.lody.virtual.client.hook.delegate.LimbusGuardLifecycle.Event;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -25,6 +29,7 @@ public class LimbusGameSessionTracker {
     private static final String SESSION_FILE_NAME = "limbus_game_session.cfg";
 
     private static final LimbusGameSessionTracker sInstance = new LimbusGameSessionTracker();
+    private final LimbusGuardLifecycle<Activity> guard = new LimbusGuardLifecycle<>();
 
     public static LimbusGameSessionTracker get() {
         return sInstance;
@@ -151,23 +156,44 @@ public class LimbusGameSessionTracker {
         }
     }
 
-    public void onActivityCreated(Activity activity, int vpid) {
-        if (activity == null) return;
-        int pid = Process.myPid();
-        int taskId = activity.getTaskId();
-        recordSession(activity, pid, vpid, taskId);
+    private void trace(Event event, Activity activity) {
+        if (guard.shouldLog(event, SystemClock.elapsedRealtime())) {
+            Log.i(TAG, "Game guard " + event + " pid=" + Process.myPid()
+                    + (activity == null ? "" : " activity=" + activity.getClass().getName()));
+        }
     }
 
-    public void onActivityResumed(Activity activity, int vpid) {
-        if (activity == null) return;
-        int pid = Process.myPid();
-        int taskId = activity.getTaskId();
-        recordSession(activity, pid, vpid, taskId);
+    public boolean onActivityEntered(Activity activity, int vpid, boolean created) {
+        Intent intent = activity.getIntent();
+        ComponentName component = intent == null ? null : intent.getComponent();
+        boolean mainLaunch = intent != null && Intent.ACTION_MAIN.equals(intent.getAction())
+                && (intent.hasCategory(Intent.CATEGORY_LAUNCHER) || intent.hasCategory(Intent.CATEGORY_INFO));
+        boolean entry = LimbusGuardLifecycle.isEntry(activity.getPackageName(), activity.getClass().getName(),
+                component == null ? null : component.getPackageName(),
+                component == null ? null : component.getClassName(), mainLaunch);
+        Event event = guard.enter(activity, entry, created);
+        trace(event, activity);
+        if (event != Event.CREATED && event != Event.RESUMED) return false;
+        recordSession(activity, Process.myPid(), vpid, activity.getTaskId());
+        return true;
     }
 
-    public void onActivityDestroyed(Activity activity) {
-        if (activity == null) return;
-        int pid = Process.myPid();
-        clearSessionIfMatchingPid(activity, pid);
+    public boolean onActivityDestroyed(Activity activity) {
+        Event event = guard.destroy(activity, activity.isChangingConfigurations());
+        trace(event, activity);
+        if (event != Event.EXIT) return false;
+        clearSessionIfMatchingPid(activity, Process.myPid());
+        return true;
+    }
+
+    public boolean canStopGameGuard() {
+        if (guard.canStop()) return true;
+        trace(Event.STALE_STOP, null);
+        return false;
+    }
+
+    public void onGameTaskRemoved(Context context) {
+        guard.taskRemoved();
+        clearSession(context);
     }
 }

@@ -18,6 +18,8 @@ internal data class LauncherDelta(
     companion object {
         const val MANIFEST = "update-manifest.json"
         const val MAX_MANIFEST = 64 * 1024
+        // Up to five published versions and the last internal build of this cycle.
+        private const val MAX_SHARED_BASES = 6
         private val hex = Regex("[a-f0-9]{64}")
 
         // The APK digest must be known independently of the patch. Never take a URL from JSON.
@@ -38,7 +40,7 @@ internal data class LauncherDelta(
                 require(release.sha256.matches(hex) && doc.getString("sha256") == release.sha256)
                 if (format == 2) {
                     val list = doc.getJSONArray("bases")
-                    require(list.length() in 1..5)
+                    require(list.length() in 1..MAX_SHARED_BASES)
                     val bases = (0 until list.length()).map { index ->
                         val item = list.getJSONObject(index)
                         Base(item.getLong("from"), item.getLong("size"), item.getString("baseSha256"))

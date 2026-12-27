@@ -82,6 +82,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.limbuszhcn.container.AndroidContainerRuntimeFactory
+import com.example.limbuszhcn.container.AccountRemovalResult
 import com.example.limbuszhcn.container.AndroidInstalledGameImporter
 import com.example.limbuszhcn.container.CachedPatchMetadata
 import com.example.limbuszhcn.container.ContainerPatchInstaller
@@ -298,6 +299,7 @@ class MainActivity : ComponentActivity() {
             var showIndexRestartHint by remember { mutableStateOf(false) }
             var taskProgress by remember { mutableStateOf<TaskProgress?>(null) }
             var busyMessage by remember { mutableStateOf("正在准备容器与汉化环境...") }
+            var accountRefresh by remember { mutableStateOf(0) }
             var gameRunning by remember {
                 mutableStateOf(runCatching { containerRuntime.isGameRunning() }.getOrDefault(false))
             }
@@ -650,6 +652,7 @@ class MainActivity : ComponentActivity() {
             }
 
             onResumeGameStateRefresh = {
+                accountRefresh++
                 val refreshToken = gameStateRefreshSeq.incrementAndGet()
                 Thread {
                     val running = runCatching {
@@ -921,15 +924,14 @@ class MainActivity : ComponentActivity() {
                 val startedAt = SystemClock.elapsedRealtime()
                 fun updateLaunchStage(step: Int, description: String) {
                     TaskReporter.stage(description, step)
-                    val stage = "步骤 $step/4：$description"
                     val elapsedMillis = SystemClock.elapsedRealtime() - startedAt
                     PersistentDiagnosticLog.info(
                         TAG,
-                        "Launch preparation stage=$stage elapsedMs=$elapsedMillis forceRestart=$forceRestart"
+                        "Launch preparation step=$step stage=$description elapsedMs=$elapsedMillis forceRestart=$forceRestart"
                     )
                     runOnUiThread {
-                        busyMessage = stage
-                        message = stage
+                        busyMessage = description
+                        message = description
                     }
                 }
 
@@ -1031,9 +1033,15 @@ class MainActivity : ComponentActivity() {
                             progress = { update ->
                                 runOnUiThread {
                                     if (!cancellation.get()) {
+                                        val merging = update.phase == "正在合并资源"
                                         taskProgress = TaskProgress(
                                             update.phase, update.bytes, update.total,
-                                            if (update.phase == "正在合并资源") "个文件" else "B"
+                                            if (merging) "个文件" else "B",
+                                            phase = when {
+                                                exporting -> ProgressPhase.Export
+                                                merging -> ProgressPhase.MergeResources
+                                                else -> ProgressPhase.Import
+                                            }
                                         )
                                     }
                                 }
@@ -1105,6 +1113,27 @@ class MainActivity : ComponentActivity() {
             LimbusZhCNTheme {
                 LimbusPeScreenRedesign(
                     containerStatus = containerStatus,
+                    accountRefresh = accountRefresh,
+                    readGoogleAccounts = containerRuntime::maskedGoogleAccounts,
+                    onRemoveGoogleAccount = { id, confirmed ->
+                        if (buttonTask == null && !gameRunning) {
+                            startTask(TaskKind.Other, "正在移除沙盒账号…")
+                            message = "正在核对并移除沙盒内的本地账号记录…"
+                            Thread {
+                                val result = runCatching {
+                                    containerRuntime.removeSandboxGoogleAccount(id, confirmed)
+                                }.getOrDefault(AccountRemovalResult.UNCERTAIN)
+                                PersistentDiagnosticLog.info(TAG, "Sandbox account removal result=${result.name}")
+                                runOnUiThread {
+                                    accountRefresh++
+                                    message = result.message
+                                    val outcome = if (result == AccountRemovalResult.REMOVED) Result.success(Unit)
+                                        else Result.failure(IllegalStateException(result.name))
+                                    finishTask(outcome, result.message)
+                                }
+                            }.start()
+                        }
+                    },
                     lastInstall = lastInstall,
                     cachedMeta = cachedMeta,
                     fontStatus = fontStatus,
@@ -1558,9 +1587,10 @@ class MainActivity : ComponentActivity() {
                         updateDownloadCancel = cancelFlag
                         launcherUpdateState = LauncherUpdateState.Downloading(
                             release = release,
-                            downloadedBytes = 0L,
-                            totalBytes = release.downloadBytes ?: -1L,
-                            phase = if (release.delta != null) "正在准备增量更新" else "正在准备完整更新"
+                            progress = TaskProgress(
+                                if (release.delta != null) "正在准备增量更新" else "正在准备完整更新",
+                                phase = ProgressPhase.ApkPrepare
+                            )
                         )
                         Thread {
                             val result = runCatching {
@@ -1568,15 +1598,10 @@ class MainActivity : ComponentActivity() {
                                     release = release,
                                     currentVersionCode = BuildConfig.VERSION_CODE.toLong(),
                                     cancelled = cancelFlag
-                                ) { phase, downloaded, total ->
+                                ) { update ->
                                     runOnUiThread {
                                         if (!cancelFlag.get()) {
-                                            launcherUpdateState = LauncherUpdateState.Downloading(
-                                                release = release,
-                                                downloadedBytes = downloaded,
-                                                totalBytes = total,
-                                                phase = phase
-                                            )
+                                            launcherUpdateState = LauncherUpdateState.Downloading(release, update)
                                         }
                                     }
                                 }

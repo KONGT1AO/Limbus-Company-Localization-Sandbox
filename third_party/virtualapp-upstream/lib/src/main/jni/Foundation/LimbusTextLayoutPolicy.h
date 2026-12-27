@@ -5,6 +5,19 @@
 
 namespace limbus_text_layout {
 
+// The reward caption has identical Japanese and Chinese text. Unity may
+// append a numeric copy suffix to this row, e.g. " (1)".
+inline bool is_mirror_pass_label(const std::string &component, const std::string &parent,
+                                 const std::string &text) {
+    if (component != "[Text]Floor" || text != "投影度") return false;
+    constexpr char row[] = "[Rect]MirrorDungeonPassExp";
+    constexpr size_t base = sizeof(row) - 1;
+    if (parent == row) return true;
+    if (parent.size() < base + 4 || parent.compare(0, base, row) != 0 ||
+        parent.compare(base, 2, " (") != 0 || parent.back() != ')') return false;
+    return parent.find_first_not_of("0123456789", base + 2) == parent.size() - 1;
+}
+
 // 中文材质独立维护描边参数，不继承日文材质的图集、字重或膨胀值。
 constexpr float kChineseOutlineWidth = 0.0f;
 // TMP 的描边会向内覆盖字面；等宽膨胀抵消这部分覆盖，将黑边移到原轮廓外。

@@ -158,6 +158,34 @@ import static android.content.pm.ActivityInfo.LAUNCH_SINGLE_TOP;
         }
     }
 
+    boolean hasGoogleAuthActivity(int userId) {
+        synchronized (mHistory) {
+            for (int i = 0; i < mHistory.size(); i++) {
+                TaskRecord task = mHistory.valueAt(i);
+                synchronized (task.activities) {
+                    for (ActivityRecord record : task.activities) {
+                        if (isGoogleAuthActivity(record, userId)) return true;
+                    }
+                }
+            }
+        }
+        synchronized (mLaunchingActivities) {
+            for (ActivityRecord record : mLaunchingActivities) {
+                if (isGoogleAuthActivity(record, userId)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isGoogleAuthActivity(ActivityRecord record, int userId) {
+        if (record.userId != userId || !"com.google.android.gms".equals(record.info.packageName)) {
+            return false;
+        }
+        String name = record.component.getClassName();
+        return name.startsWith("org.microg.gms.auth.") || name.startsWith("org.microg.gms.accountaction.")
+                || name.startsWith("com.google.android.gms.auth.");
+    }
+
     void finishAllActivities(){
         synchronized (mHistory) {
             int N = mHistory.size();

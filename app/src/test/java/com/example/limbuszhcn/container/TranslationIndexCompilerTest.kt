@@ -13,6 +13,24 @@ import kotlin.io.path.readText
 
 /** 验证全文冲突、词典保护、短术语安全边界与索引原子发布。 */
 class TranslationIndexCompilerTest {
+    @Test
+    fun mirrorThemeMetadataProtectsOnlyTranslatedNamesWithoutSourceCollisions() {
+        val compiler = TranslationIndexCompiler().apply {
+            add(record("jp/JP_MirrorDungeonTheme-1.json", "1127", "name", "深夜清掃 BokGak", "深夜清扫 复刻"))
+            add(record("MirrorDungeonTheme-2.json", "1", "name", "新しい主題", "新主题"))
+            add(record("MirrorDungeonTheme-1.json", "2", "desc", "説明", "说明"))
+            add(record("MirrorDungeonThemeExtra.json", "3", "name", "掃除", "清扫"))
+            add(record("MirrorDungeonTheme-1.json", "4", "name", "真夜中", "深夜"))
+            add(record("BattleUIText.json", "5", "content", "深夜", "午夜"))
+        }
+        val index = compiler.compile("test", "archive")
+        assertEquals(setOf("深夜清扫 复刻", "新主题"),
+            index.contextEntries.filterKeys { it.startsWith("@mirror-theme\u001f") }.values.toSet())
+        assertEquals("深夜清扫 复刻", index.uniqueEntries["深夜清掃 BokGak"])
+        assertEquals("午夜", index.uniqueEntries["深夜"])
+        assertFalse(index.uniqueEntries.containsKey("深夜清扫 复刻"))
+    }
+
     /** 纯标点仍能整句汉化，但不能作为任意字符串内部的替换片段。 */
     @Test
     fun keepsPunctuationTranslationsExactWithoutRewritingCodesAsEmbeddedTerms() {

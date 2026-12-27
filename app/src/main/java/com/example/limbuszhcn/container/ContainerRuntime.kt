@@ -38,6 +38,13 @@ interface ContainerRuntime {
      */
     fun isGameRunning(): Boolean = false
 
+    /** 仅返回沙盒账号的脱敏标签。null 表示不可读取，空列表表示尚未添加。 */
+    fun maskedGoogleAccounts(): SandboxAccounts? = null
+
+    /** 只接受用户确认的实例 ID 和当时的脱敏快照。 */
+    fun removeSandboxGoogleAccount(id: String, confirmed: SandboxAccounts): AccountRemovalResult =
+        AccountRemovalResult.UNAVAILABLE
+
     /**
      * 仅把已有游戏任务恢复到前台，不执行环境校验或重新初始化。
      *

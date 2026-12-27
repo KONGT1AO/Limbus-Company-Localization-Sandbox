@@ -14,7 +14,7 @@ class SharedLauncherDeltaTest {
     private val common = ByteArray(90000) { (it % 251).toByte() }
     private val tail = byteArrayOf(9, 8, 7)
     private val inputs by lazy {
-        (1..5).map { n -> dir.newFile("$n.apk").apply { writeBytes(ByteArray(n) + common) } }
+        (1..6).map { n -> dir.newFile("$n.apk").apply { writeBytes(ByteArray(n) + common) } }
     }
     private val result by lazy { dir.newFile("target.apk").apply { writeBytes(common + tail) } }
     private val artifact by lazy { dir.newFile("LimbusLocalizer-v1.1.2.delta") }
@@ -58,7 +58,7 @@ class SharedLauncherDeltaTest {
     private fun select(doc: JSONObject, from: Long = 329) = LauncherDelta.select(release, from, doc.toString())
 
     @Test fun allColumnsRestoreSameTargetFromOneFile() {
-        for (count in 1..5) {
+        for (count in 1..6) {
             val doc = shared(count)
             inputs.take(count).forEachIndexed { index, file ->
                 val delta = requireNotNull(select(doc, 325L + index))
@@ -79,12 +79,26 @@ class SharedLauncherDeltaTest {
         val repeat = shared()
         repeat.getJSONArray("bases").getJSONObject(2).put("from", 326)
         assertNull(select(repeat))
-        val six = shared()
-        six.getJSONArray("bases").put(six.getJSONArray("bases").getJSONObject(0).put("from", 324))
-        assertNull(select(six))
+        // Seven distinct, sorted and otherwise valid bases must still be rejected.
+        val seven = shared(6)
+        val entries = seven.getJSONArray("bases")
+        val tooMany = JSONArray().put(JSONObject(entries.getJSONObject(0).toString()).put("from", 324))
+        for (i in 0 until entries.length()) tooMany.put(entries.get(i))
+        assertNull(select(seven.put("bases", tooMany)))
         val unsafe = shared()
         unsafe.getJSONObject("patch").put("file", "../bad.delta")
         assertNull(select(unsafe))
+    }
+
+    @Test fun sixthBaseNeedsItsOwnExactApkAndMatchingHeader() {
+        val doc = shared(6)
+        val test = requireNotNull(select(doc, 330))
+        assertTrue(runCatching { test.checkBase(inputs[4]) {} }.isFailure)
+        test.checkBase(inputs.last()) {}
+        doc.getJSONArray("bases").getJSONObject(5).put("baseSha256", "0".repeat(64))
+        val official = requireNotNull(select(doc, 325))
+        assertTrue(runCatching { official.apply(inputs.first(), artifact, output, {}) {} }.isFailure)
+        assertFalse(output.exists())
     }
 
     @Test fun wrongBaseOrInconsistentHeaderCannotBeUsed() {
@@ -93,13 +107,13 @@ class SharedLauncherDeltaTest {
         assertTrue(runCatching { delta.checkBase(inputs.first()) {} }.isFailure)
         doc.getJSONArray("bases").getJSONObject(0).put("baseSha256", "0".repeat(64))
         val altered = requireNotNull(select(doc))
-        assertTrue(runCatching { altered.apply(inputs.last(), artifact, output, {}) {} }.isFailure)
+        assertTrue(runCatching { altered.apply(inputs[4], artifact, output, {}) {} }.isFailure)
         assertFalse(output.exists())
     }
 
     @Test fun corruptionInOtherColumnOrTrailingDataFallsBack() {
         for (badOffset in listOf(true, false)) {
-            val delta = requireNotNull(select(shared(badOffset = badOffset, extra = !badOffset)))
+            val delta = requireNotNull(select(shared(6, badOffset = badOffset, extra = !badOffset), 330))
             val path = withFullFallback(delta, {}, {
                 it.apply(inputs.last(), artifact, output, {}) {}
                 "delta"

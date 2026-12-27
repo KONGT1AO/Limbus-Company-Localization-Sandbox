@@ -9,17 +9,12 @@ internal data class TaskProgress(
     val total: Long = 0,
     val unit: String = "",
     val bytesPerSecond: Long = 0,
-    val launchStep: Int = 0
+    val launchStep: Int = 0,
+    val phase: ProgressPhase = ProgressPhase.Prepare
 ) {
-    // A launch step identifies the running operation, not a measured percentage.
-    val fraction: Float? get() = when {
-        launchStep > 0 -> (launchStep - 1) / 4f
-        total > 0 && completed <= total -> completed.toFloat() / total
-        else -> null
-    }
-
-    val percent: Int? get() = if (launchStep == 0 && total > 0 && completed in 0..total) {
-        (completed * 100 / total).toInt()
+    // A measured phase fraction. The overall progress is calculated separately.
+    val fraction: Float? get() = if (total > 0 && completed in 0..total) {
+        completed.toFloat() / total
     } else null
 
     fun detail(): String = buildString {
@@ -29,7 +24,7 @@ internal data class TaskProgress(
             n >= 1024 -> String.format(Locale.ROOT, "%.1f KiB", n / 1024.0)
             else -> "$n B"
         }
-        val known = total > 0 && completed <= total
+        val known = fraction != null
         if (unit == "B") {
             append(size(completed))
             if (known) append(" / " + size(total))
@@ -65,16 +60,20 @@ internal object TaskReporter {
         }
     }
 
-    fun stage(name: String, step: Int? = null) {
-        current.get()?.report(name, step = step)
+    fun stage(name: String, step: Int) {
+        current.get()?.report(name, step = step, phase = ProgressPhase.LaunchStep)
     }
 
-    fun files(name: String, done: Int, total: Int = 0) {
-        current.get()?.report(name, done.toLong(), total.toLong(), "项")
+    fun stage(phase: ProgressPhase, label: String = phase.title) {
+        current.get()?.report(label, phase = phase)
+    }
+
+    fun files(phase: ProgressPhase, done: Int, total: Int = 0) {
+        current.get()?.report(phase.title, done.toLong(), total.toLong(), "项", phase = phase)
     }
 
     fun download(done: Long, total: Long) {
-        current.get()?.report("正在下载汉化文件", done, total, "B")
+        current.get()?.report(ProgressPhase.Download.title, done, total, "B", phase = ProgressPhase.Download)
     }
 
     internal class Session(
@@ -93,7 +92,10 @@ internal object TaskReporter {
             pending = null
         }
 
-        fun report(name: String, done: Long = 0, total: Long = 0, unit: String = "", step: Int? = null) {
+        fun report(
+            name: String, done: Long = 0, total: Long = 0, unit: String = "",
+            step: Int? = null, phase: ProgressPhase = ProgressPhase.Prepare
+        ) {
             val now = clockMillis()
             if (step != null) stepNumber = step
             val starting = name != stage || done == 0L
@@ -104,7 +106,7 @@ internal object TaskReporter {
             }
             val elapsed = now - started
             val speed = if (unit == "B" && elapsed >= 500) done * 1000 / elapsed else 0
-            pending = TaskProgress(name, done, total, unit, speed, stepNumber)
+            pending = TaskProgress(name, done, total, unit, speed, stepNumber, phase)
             if (starting || done == total || now - lastUpdate >= 120) {
                 lastUpdate = now
                 flush()

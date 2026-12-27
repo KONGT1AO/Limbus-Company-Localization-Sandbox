@@ -10,6 +10,8 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import com.example.limbuszhcn.PersistentDiagnosticLog
+import com.example.limbuszhcn.ProgressPhase
+import com.example.limbuszhcn.TaskProgress
 import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -25,9 +27,7 @@ internal sealed class LauncherUpdateState {
     data class Available(val release: LauncherUpdateRelease) : LauncherUpdateState()
     data class Downloading(
         val release: LauncherUpdateRelease,
-        val downloadedBytes: Long,
-        val totalBytes: Long,
-        val phase: String = "正在下载完整安装包"
+        val progress: TaskProgress
     ) : LauncherUpdateState()
 
     data class ReadyToInstall(
@@ -164,7 +164,7 @@ internal class LauncherSelfUpdateManager(
         release: LauncherUpdateRelease,
         currentVersionCode: Long,
         cancelled: AtomicBoolean,
-        onProgress: (String, Long, Long) -> Unit
+        onProgress: (TaskProgress) -> Unit
     ): File {
         val dir = updateCacheDir
         val finalFile = File(dir, release.assetName)
@@ -173,18 +173,18 @@ internal class LauncherSelfUpdateManager(
         fun check() {
             if (cancelled.get()) throw CancelledDownloadException()
         }
-        var lastPhase = ""
+        var lastPhase: ProgressPhase? = null
         var lastUpdate = 0L
-        fun report(phase: String, done: Long = 0, total: Long = -1) {
+        fun report(phase: ProgressPhase, done: Long = 0, total: Long = -1) {
             val now = android.os.SystemClock.elapsedRealtime()
             if (phase != lastPhase || done == total || now - lastUpdate >= 120) {
-                onProgress(phase, done, total)
+                onProgress(TaskProgress(phase.title, done, total, "B", phase = phase))
                 lastPhase = phase
                 lastUpdate = now
             }
         }
         fun verify(file: File) {
-            report("正在校验完整安装包与签名")
+            report(if (file == finalFile) ProgressPhase.ApkCache else ProgressPhase.ApkVerify)
             verifyDownloadedApk(file, release, currentVersionCode, ::check)
             check()
         }
@@ -207,22 +207,22 @@ internal class LauncherSelfUpdateManager(
                 require(delta.from == currentVersionCode && delta.to == release.versionCodeHint)
                 require(delta.targetSha == release.sha256 && delta.targetSize == release.sizeBytes)
                 val base = File(context.applicationInfo.sourceDir)
-                report("正在校验当前版本")
+                report(ProgressPhase.ApkBase)
                 delta.checkBase(base, ::check)
                 space(delta.size + delta.targetSize)
                 val patchUrl = release.assetUrl.substringBeforeLast('/') + "/" + delta.name
-                report("正在下载增量包", 0, delta.size)
+                report(ProgressPhase.ApkDelta, 0, delta.size)
                 withAsset(patchUrl) { input, length ->
                     require(length <= 0 || length == delta.size)
                     patch.outputStream().buffered().use { output ->
                         copyLimited(input, output, delta.size, ::check) {
-                            report("正在下载增量包", it, delta.size)
+                            report(ProgressPhase.ApkDelta, it, delta.size)
                         }
                     }
                 }
-                report("正在校验增量包")
+                report(ProgressPhase.ApkPatchCheck)
                 delta.apply(base, patch, part, ::check) { written ->
-                    report("正在合成安装包", written, delta.targetSize)
+                    report(ProgressPhase.ApkBuild, written, delta.targetSize)
                 }
                 verify(part)
                 PersistentDiagnosticLog.info(TAG, "Delta verified ${delta.from}->${delta.to} bytes=${delta.size} sha256=${delta.targetSha}")
@@ -233,7 +233,7 @@ internal class LauncherSelfUpdateManager(
                 patch.delete()
                 part.delete()
                 check()
-                val phase = if (error == null) "正在下载完整安装包" else "增量不可用，正在下载完整包"
+                val phase = if (error == null) ProgressPhase.ApkFull else ProgressPhase.ApkFallback
                 report(phase, 0, release.sizeBytes ?: -1)
                 withAsset(release.assetUrl) { input, length ->
                     val expected = release.sizeBytes ?: length

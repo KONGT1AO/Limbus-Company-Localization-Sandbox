@@ -428,7 +428,7 @@ public final class AppInstrumentation extends InstrumentationDelegate implements
                 return;
             }
 
-            Log.i("LimbusVA", "Observed microG Google login navigation; scheduling bridge check url=" + currentUrl);
+            Log.i("LimbusVA", "Observed microG login navigation; scheduling bridge check");
             // 不再在发现 URL 的瞬间抢先强行设为 VISIBLE，避免透明 WebView 提前覆盖确认页或吞掉点击；
             // 先给 microG 原生 mm.showView() 桥接 3 秒时间，仅在桥接确实停滞时才兜底显露。
             loginWebView.postDelayed(
@@ -477,7 +477,6 @@ public final class AppInstrumentation extends InstrumentationDelegate implements
         }
         loginWebView.evaluateJavascript(
                 "(function(){return JSON.stringify({readyState:document.readyState,"
-                        + "path:location.pathname,hash:location.hash,"
                         + "hasBridge:typeof window.mm!=='undefined',"
                         + "bodyChildren:document.body?document.body.childElementCount:-1});})()",
                 value -> Log.i("LimbusVA", "microG login WebView state=" + value));

@@ -11,6 +11,8 @@ import java.io.File
 import java.util.zip.ZipFile
 import com.example.limbuszhcn.gamefs.GameResourceTransfer
 import com.lody.virtual.client.hook.delegate.LimbusGameSessionTracker
+import com.lody.virtual.client.ipc.VAccountManager
+import com.lody.virtual.client.ipc.VActivityManager
 
 internal enum class VirtualGameLaunchAction {
     RESUME_EXISTING,
@@ -199,6 +201,47 @@ class VirtualAppContainerRuntime(
 
     override fun stopGameForResourceTransfer() {
         bridge.stopGameForResourceTransfer(LocalContainerRuntime.GAME_PACKAGE)
+    }
+
+    override fun maskedGoogleAccounts(): SandboxAccounts? {
+        if (!bridge.available) return null
+        return try {
+            // 直接查询虚拟用户 0，绝不回退到宿主系统 AccountManager。
+            val snapshot = VAccountManager.get().service.getSandboxGoogleAccounts() ?: return null
+            val guard = try {
+                val manager = VActivityManager.get().service
+                val processes = context.getSystemService(ActivityManager::class.java)?.runningAppProcesses
+                val slots = processes?.filter { it.processName.startsWith("${context.packageName}:p") }
+                    ?.map { it.pid }?.toSet()
+                accountGuard(
+                    manager.getRunningAppProcesses(LocalContainerRuntime.GAME_PACKAGE, 0)?.map { it.pid }?.toSet(),
+                    manager.getRunningAppProcesses("com.google.android.gms", 0)?.map { it.pid }?.toSet(),
+                    slots,
+                    if (snapshot.containsKey("authBusy")) snapshot.getBoolean("authBusy") else null
+                )
+            } catch (error: Exception) {
+                AccountGuard.UNKNOWN
+            }
+            maskedSnapshot(
+                snapshot.getStringArrayList("ids") ?: return null,
+                snapshot.getStringArrayList("names") ?: return null,
+                guard
+            )
+        } catch (error: Exception) {
+            Log.w(TAG, "Sandbox account list unavailable (${error.javaClass.simpleName})")
+            null
+        }
+    }
+
+    override fun removeSandboxGoogleAccount(id: String, confirmed: SandboxAccounts): AccountRemovalResult {
+        return try {
+            removeConfirmedAccount(id, confirmed, ::maskedGoogleAccounts) { target, expected ->
+                VAccountManager.get().service.removeSandboxGoogleAccount(target, expected)
+            }
+        } catch (failure: Exception) {
+            // A Binder disconnect can occur after commit. Do not retry or log the request.
+            AccountRemovalResult.UNCERTAIN
+        }
     }
 
     override fun isGameRunning(): Boolean =

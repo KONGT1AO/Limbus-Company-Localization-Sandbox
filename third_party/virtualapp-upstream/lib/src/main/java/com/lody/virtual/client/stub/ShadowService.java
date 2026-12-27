@@ -169,10 +169,6 @@ public abstract class ShadowService extends Service {
                 } else {
                     stopForeground(true);
                 }
-                android.app.NotificationManager nm = (android.app.NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-                if (nm != null) {
-                    nm.cancel(HiddenForeNotification.FOREGROUND_NOTIFICATION_ID);
-                }
             } else {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                     stopForeground(STOP_FOREGROUND_DETACH);
@@ -184,7 +180,8 @@ public abstract class ShadowService extends Service {
             VLog.i("LimbusVA", "Limbus game guard foreground stopped pid="
                     + Process.myPid() + " removeNotification=" + removeNotification);
         } catch (Throwable error) {
-            VLog.w("LimbusVA", "Unable to stop Limbus game guard: " + error);
+            VLog.w("LimbusVA", "Unable to demote Limbus game guard removeNotification="
+                    + removeNotification + ": " + error);
         }
     }
 
@@ -211,8 +208,12 @@ public abstract class ShadowService extends Service {
             return START_NOT_STICKY;
         }
         if (isLimbusGameGuardStopAction(intent)) {
+            // A replacement activity may already own this slot by the time STOP arrives.
+            if (!LimbusGameSessionTracker.get().canStopGameGuard()) {
+                return START_NOT_STICKY;
+            }
             stopLimbusGameGuard(true);
-            stopSelf();
+            stopSelfResult(startId);
             return START_NOT_STICKY;
         }
         if (isLimbusGameGuardAction(intent)) {
@@ -259,7 +260,7 @@ public abstract class ShadowService extends Service {
         if (VClient.get().isAppRunning()
                 && "com.ProjectMoon.LimbusCompany".equals(VClient.get().getCurrentPackage())) {
             VLog.i("LimbusVA", "Limbus game guard task removed");
-            LimbusGameSessionTracker.get().clearSession(this);
+            LimbusGameSessionTracker.get().onGameTaskRemoved(this);
             stopLimbusGameGuard(true);
             stopSelf();
         }

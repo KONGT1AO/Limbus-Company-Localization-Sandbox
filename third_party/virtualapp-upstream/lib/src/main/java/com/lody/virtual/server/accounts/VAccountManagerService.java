@@ -6,6 +6,7 @@ import android.accounts.AuthenticatorDescription;
 import android.accounts.IAccountAuthenticator;
 import android.accounts.IAccountAuthenticatorResponse;
 import android.accounts.IAccountManagerResponse;
+import android.app.ActivityManager;
 import android.annotation.TargetApi;
 import android.content.ComponentName;
 import android.content.Context;
@@ -43,18 +44,16 @@ import com.lody.virtual.server.pm.VPackageManagerService;
 
 import org.xmlpull.v1.XmlPullParser;
 
-import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import mirror.com.android.internal.R_Hide;
 
@@ -74,13 +73,18 @@ public class VAccountManagerService extends IAccountManager.Stub {
     };
     private static final long CHECK_IN_TIME = 30 * 24 * 60 * 1000L;
     private static final String TAG = VAccountManagerService.class.getSimpleName();
+    private static final String GMS_PACKAGE = "com.google.android.gms";
     private final SparseArray<List<VAccount>> accountsByUserId = new SparseArray<>();
+    // Visibility rows share the accountsByUserId lock with their owning accounts.
     private final SparseArray<List<VAccountVisibility>> accountsVisibilitiesByUserId = new SparseArray<>();
     private final LinkedList<AuthTokenRecord> authTokenRecords = new LinkedList<>();
     private final LinkedHashMap<String, Session> mSessions = new LinkedHashMap<>();
     private final AuthenticatorCache cache = new AuthenticatorCache();
     private Context mContext = VirtualCore.get().getContext();
     private long lastAccountChangeTime = 0;
+    private AccountFileStore accountFiles;
+    private boolean storageReady;
+    private final AtomicBoolean removingGoogleAccount = new AtomicBoolean();
 
 
     public static VAccountManagerService get() {
@@ -88,8 +92,7 @@ public class VAccountManagerService extends IAccountManager.Stub {
     }
 
     public static void systemReady() {
-        get().readAllAccounts();
-        get().readAllAccountVisibilities();
+        get().loadAccountState();
     }
 
     private static AuthenticatorDescription parseAuthenticatorDescription(Resources resources, String packageName,
@@ -176,6 +179,115 @@ public class VAccountManagerService extends IAccountManager.Stub {
     }
 
 
+    @Override
+    public Bundle getSandboxGoogleAccounts() {
+        Bundle snapshot = new Bundle();
+        ArrayList<String> names = new ArrayList<>();
+        ArrayList<String> ids = new ArrayList<>();
+        synchronized (accountsByUserId) {
+            if (!storageReady) return null;
+            List<VAccount> accounts = accountsByUserId.get(0);
+            if (accounts != null) {
+                for (VAccount account : accounts) {
+                    if (account.userId == 0 && "com.google".equals(account.type)) {
+                        names.add(account.name);
+                        ids.add(account.instanceId);
+                    }
+                }
+            }
+        }
+        snapshot.putStringArrayList("names", names);
+        snapshot.putStringArrayList("ids", ids);
+        // Release account lock before checking activities or sessions.
+        try {
+            snapshot.putBoolean("authBusy", removingGoogleAccount.get() || googleAuthBusy());
+        } catch (RuntimeException ignored) {
+            // No flag = unknown. The read-only list is still available.
+        }
+        return snapshot;
+    }
+
+    private boolean googleAuthBusy() {
+        if (VActivityManagerService.get().hasGoogleAuthActivity(0)) return true;
+        synchronized (mSessions) {
+            for (Session session : mSessions.values()) {
+                if (session.mUserId == 0 && "com.google".equals(session.mAuthenticatorInfo.desc.type)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Virtual clients share the host UID. Require the launcher PID as well as the UID.
+    private boolean launcherIdle(int callerPid) {
+        VActivityManagerService am = VActivityManagerService.get();
+        if (am.isAppPid(callerPid) || googleAuthBusy()
+                || !am.getRunningAppProcesses("com.ProjectMoon.LimbusCompany", 0).isEmpty()) return false;
+        String host = VirtualCore.get().getHostPkg();
+        HashSet<Integer> gms = new HashSet<>();
+        for (com.lody.virtual.remote.AppRunningProcessInfo process :
+                am.getRunningAppProcesses(GMS_PACKAGE, 0)) {
+            gms.add(process.pid);
+        }
+        boolean launcher = false;
+        ActivityManager system = (ActivityManager) mContext.getSystemService(Context.ACTIVITY_SERVICE);
+        for (ActivityManager.RunningAppProcessInfo process : system.getRunningAppProcesses()) {
+            if (process.uid != android.os.Process.myUid()) continue;
+            if (process.pid == callerPid && host.equals(process.processName)) launcher = true;
+            if (process.processName.startsWith(host + ":p") && !gms.remove(process.pid)) return false;
+        }
+        return launcher && gms.isEmpty();
+    }
+
+    private VAccount removalTargetLocked(String id, String[] expected) {
+        List<VAccount> list = accountsByUserId.get(0);
+        if (!storageReady || list == null || id == null || expected == null) return null;
+        HashSet<String> remaining = new HashSet<>(java.util.Arrays.asList(expected));
+        if (remaining.size() != expected.length) return null;
+        VAccount match = null;
+        for (VAccount row : list) {
+            if (row.userId != 0 || !"com.google".equals(row.type)) continue;
+            if (!remaining.remove(row.instanceId)) return null;
+            if (id.equals(row.instanceId)) match = row;
+        }
+        return remaining.isEmpty() ? match : null;
+    }
+
+    @Override
+    public String removeSandboxGoogleAccount(String id, String[] expected) {
+        int callerPid = Binder.getCallingPid();
+        if (Binder.getCallingUid() != android.os.Process.myUid() || callerPid <= 0) return "UNAVAILABLE";
+        if (!removingGoogleAccount.compareAndSet(false, true)) return "BUSY";
+        long identity = Binder.clearCallingIdentity();
+        try {
+            if (!launcherIdle(callerPid)) return "BUSY";
+            final VAccount target;
+            final Account account;
+            synchronized (accountsByUserId) {
+                target = removalTargetLocked(id, expected);
+                if (target == null) return "CHANGED";
+                account = new Account(target.name, target.type);
+            }
+            // Maintenance forgets the local VirtualApp record only. Verify the registered
+            // provider from local metadata without starting or calling the authenticator.
+            AuthenticatorInfo info = getAuthenticatorInfo("com.google");
+            if (info == null || !GMS_PACKAGE.equals(info.serviceInfo.packageName)) {
+                return "UNAVAILABLE";
+            }
+            if (!launcherIdle(callerPid)) return "BUSY";
+            synchronized (accountsByUserId) {
+                if (target != removalTargetLocked(id, expected) || getAccount(0, account) != target) {
+                    return "CHANGED";
+                }
+                return removeAccountLocked(0, account, target) ? "REMOVED" : "SAVE_FAILED";
+            }
+        } finally {
+            Binder.restoreCallingIdentity(identity);
+            removingGoogleAccount.set(false);
+        }
+    }
+
     private List<Account> getAccountList(int userId, String type) {
         synchronized (accountsByUserId) {
             List<Account> accounts = new ArrayList<>();
@@ -229,20 +341,20 @@ public class VAccountManagerService extends IAccountManager.Stub {
         if (notifyOnAuthFailure) {
             loginOptions.putBoolean(AccountManagerCompat.KEY_NOTIFY_ON_FAILURE, true);
         }
-        if (!customTokens) {
-            VAccount vAccount;
-            synchronized (accountsByUserId) {
-                vAccount = getAccount(userId, account);
-            }
-            String authToken = vAccount != null ? vAccount.authTokens.get(authTokenType) : null;
-            if (authToken != null) {
-                Bundle result = new Bundle();
-                result.putString(AccountManager.KEY_AUTHTOKEN, authToken);
-                result.putString(AccountManager.KEY_ACCOUNT_NAME, account.name);
-                result.putString(AccountManager.KEY_ACCOUNT_TYPE, account.type);
-                onResult(response, result);
-                return;
-            }
+        final VAccount requestedAccount;
+        final String storedToken;
+        synchronized (accountsByUserId) {
+            requestedAccount = getAccount(userId, account);
+            storedToken = !customTokens && requestedAccount != null
+                    ? requestedAccount.authTokens.get(authTokenType) : null;
+        }
+        if (storedToken != null) {
+            Bundle result = new Bundle();
+            result.putString(AccountManager.KEY_AUTHTOKEN, storedToken);
+            result.putString(AccountManager.KEY_ACCOUNT_NAME, account.name);
+            result.putString(AccountManager.KEY_ACCOUNT_TYPE, account.type);
+            onResult(response, result);
+            return;
         }
         if (customTokens) {
             String authToken = getCustomAuthToken(userId, account, authTokenType, callerPkg);
@@ -285,27 +397,39 @@ public class VAccountManagerService extends IAccountManager.Stub {
                         }
                         if (!customTokens) {
                             synchronized (accountsByUserId) {
-                                VAccount account = getAccount(userId, name, type);
-                                if (account == null) {
+                                // Do not recreate a removed account from a late response.
+                                boolean ownerUnchanged = requestedAccount == null
+                                        || getAccount(userId, account) == requestedAccount;
+                                if (ownerUnchanged && getAccount(userId, name, type) == null) {
                                     List<VAccount> accounts = accountsByUserId.get(userId);
                                     if (accounts == null) {
                                         accounts = new ArrayList<>();
                                         accountsByUserId.put(userId, accounts);
                                     }
-                                    account = new VAccount(userId, new Account(name, type));
-                                    accounts.add(account);
-                                    saveAllAccounts();
+                                    accounts.add(new VAccount(userId, new Account(name, type)));
+                                    if (!persistLocked(true, false)) {
+                                        accounts.remove(accounts.size() - 1);
+                                        if (accounts.isEmpty()) accountsByUserId.remove(userId);
+                                        onError(AccountManager.ERROR_CODE_REMOTE_EXCEPTION, "Account storage unavailable");
+                                        return;
+                                    }
                                 }
                             }
                         }
                         long expiryMillis = result.getLong(
                                 AccountManagerCompat.KEY_CUSTOM_TOKEN_EXPIRY, 0L);
-                        if (customTokens
+                        if (customTokens && requestedAccount != null && !TextUtils.isEmpty(callerPkg)
+                                && account.name.equals(name) && account.type.equals(type)
                                 && expiryMillis > System.currentTimeMillis()) {
                             AuthTokenRecord record = new AuthTokenRecord(userId, account, authTokenType, callerPkg, authToken, expiryMillis);
-                            synchronized (authTokenRecords) {
-                                authTokenRecords.remove(record);
-                                authTokenRecords.add(record);
+                            synchronized (accountsByUserId) {
+                                // A newly added account with the same name is a different owner.
+                                if (getAccount(userId, account) == requestedAccount) {
+                                    synchronized (authTokenRecords) {
+                                        authTokenRecords.remove(record);
+                                        authTokenRecords.add(record);
+                                    }
+                                }
                             }
                         }
                     }
@@ -330,18 +454,16 @@ public class VAccountManagerService extends IAccountManager.Stub {
         synchronized (accountsByUserId) {
             VAccount vAccount = getAccount(userId, account);
             if (vAccount != null) {
+                String previousPassword = vAccount.password;
+                Map<String, String> previousTokens = vAccount.authTokens;
                 vAccount.password = password;
-                vAccount.authTokens.clear();
-                saveAllAccounts();
-                synchronized (authTokenRecords) {
-                    Iterator<AuthTokenRecord> iterator = authTokenRecords.iterator();
-                    while (iterator.hasNext()) {
-                        AuthTokenRecord record = iterator.next();
-                        if (record.userId == userId && record.account.equals(account)) {
-                            iterator.remove();
-                        }
-                    }
+                vAccount.authTokens = new HashMap<>();
+                if (!persistLocked(true, false)) {
+                    vAccount.password = previousPassword;
+                    vAccount.authTokens = previousTokens;
+                    throw new IllegalStateException("Account storage unavailable");
                 }
+                clearCustomTokensForAccount(userId, account);
                 sendAccountsChangedBroadcast(userId);
             }
         }
@@ -354,9 +476,7 @@ public class VAccountManagerService extends IAccountManager.Stub {
         synchronized (accountsByUserId) {
             VAccount vAccount = getAccount(userId, account);
             if (vAccount != null) {
-                // FIXME: cancelNotification
-                vAccount.authTokens.put(authTokenType, authToken);
-                this.saveAllAccounts();
+                updateEntryLocked(vAccount.authTokens, authTokenType, authToken);
             }
         }
     }
@@ -366,11 +486,10 @@ public class VAccountManagerService extends IAccountManager.Stub {
     public void setUserData(int userId, Account account, String key, String value) {
         if (key == null) throw new IllegalArgumentException("key is null");
         if (account == null) throw new IllegalArgumentException("account is null");
-        VAccount vAccount = getAccount(userId, account);
-        if (vAccount != null) {
-            synchronized (accountsByUserId) {
-                vAccount.userDatas.put(key, value);
-                saveAllAccounts();
+        synchronized (accountsByUserId) {
+            VAccount vAccount = getAccount(userId, account);
+            if (vAccount != null) {
+                updateEntryLocked(vAccount.userDatas, key, value);
             }
         }
     }
@@ -621,12 +740,15 @@ public class VAccountManagerService extends IAccountManager.Stub {
     @Override
     public boolean addAccountExplicitly(int userId, Account account, String password, Bundle extras) {
         if (account == null) throw new IllegalArgumentException("account is null");
-        return insertAccountIntoDatabase(userId, account, password, extras);
+        return insertAccountIntoDatabase(userId, account, password, extras, null);
     }
 
     @Override
     public boolean removeAccountExplicitly(int userId, Account account) {
-        return account != null && removeAccountInternal(userId, account);
+        if (account == null) return false;
+        synchronized (accountsByUserId) {
+            return removeAccountLocked(userId, account, getAccount(userId, account));
+        }
     }
 
     @Override
@@ -657,8 +779,10 @@ public class VAccountManagerService extends IAccountManager.Stub {
             }
             return;
         }
-        // FIXME: Cancel Notification
-
+        final VAccount removalTarget;
+        synchronized (accountsByUserId) {
+            removalTarget = getAccount(userId, account);
+        }
         new Session(response, userId, info, expectActivityLaunch, true, account.name) {
             @Override
             protected String toDebugString(long now) {
@@ -676,15 +800,17 @@ public class VAccountManagerService extends IAccountManager.Stub {
                 if (result != null && result.containsKey(AccountManager.KEY_BOOLEAN_RESULT)
                         && !result.containsKey(AccountManager.KEY_INTENT)) {
                     final boolean removalAllowed = result.getBoolean(AccountManager.KEY_BOOLEAN_RESULT);
-                    if (removalAllowed) {
-                        removeAccountInternal(userId, account);
+                    final boolean removed;
+                    synchronized (accountsByUserId) {
+                        removed = removalAllowed && removalTarget == getAccount(userId, account)
+                                && removeAccountLocked(userId, account, removalTarget);
                     }
                     IAccountManagerResponse response = getResponseAndClose();
                     if (response != null) {
                         Log.v(TAG, getClass().getSimpleName() + " calling onResult() on response "
                                 + response);
                         Bundle result2 = new Bundle();
-                        result2.putBoolean(AccountManager.KEY_BOOLEAN_RESULT, removalAllowed);
+                        result2.putBoolean(AccountManager.KEY_BOOLEAN_RESULT, removed);
                         try {
                             response.onResult(result2);
                         } catch (RemoteException e) {
@@ -705,23 +831,37 @@ public class VAccountManagerService extends IAccountManager.Stub {
         setPasswordInternal(userId, account, null);
     }
 
-    private boolean removeAccountInternal(int userId, Account account) {
-        List<VAccount> accounts = accountsByUserId.get(userId);
-        if (accounts != null) {
-            Iterator<VAccount> iterator = accounts.iterator();
+    private void clearCustomTokensForAccount(int userId, Account account) {
+        synchronized (authTokenRecords) {
+            Iterator<AuthTokenRecord> iterator = authTokenRecords.iterator();
             while (iterator.hasNext()) {
-                VAccount vAccount = iterator.next();
-                if (userId == vAccount.userId
-                        && TextUtils.equals(vAccount.name, account.name)
-                        && TextUtils.equals(account.type, vAccount.type)) {
+                AuthTokenRecord record = iterator.next();
+                if (record.userId == userId && record.account.equals(account)) {
                     iterator.remove();
-                    saveAllAccounts();
-                    sendAccountsChangedBroadcast(userId);
-                    return true;
                 }
             }
         }
-        return false;
+    }
+
+    private boolean removeAccountLocked(int userId, Account account, VAccount target) {
+        List<VAccount> accounts = accountsByUserId.get(userId);
+        if (target == null || target.userId != userId || accounts == null) return false;
+        int index = accounts.indexOf(target);
+        if (index < 0) return false;
+        List<VAccountVisibility> rows = accountsVisibilitiesByUserId.get(userId);
+        List<VAccountVisibility> previous = rows == null ? null : new ArrayList<>(rows);
+        accounts.remove(index);
+        boolean changed = removeAccountVisibilityLocked(userId, account);
+        if (!persistLocked(true, changed)) {
+            accounts.add(index, target);
+            if (changed) accountsVisibilitiesByUserId.put(userId, previous);
+            return false;
+        }
+        target.authTokens.clear();
+        clearCustomTokensForAccount(userId, account);
+        Log.i(TAG, "Sandbox account removed; associated records cleared");
+        sendAccountsChangedBroadcast(userId);
+        return true;
     }
 
 
@@ -733,9 +873,7 @@ public class VAccountManagerService extends IAccountManager.Stub {
         synchronized (accountsByUserId) {
             VAccount vAccount = getAccount(userId, account);
             if (vAccount != null) {
-                vAccount.lastAuthenticatedTime = System.currentTimeMillis();
-                saveAllAccounts();
-                return true;
+                return updateAuthenticatedTimeLocked(vAccount);
             }
             return false;
         }
@@ -748,23 +886,28 @@ public class VAccountManagerService extends IAccountManager.Stub {
         synchronized (accountsByUserId) {
             List<VAccount> accounts = accountsByUserId.get(userId);
             if (accounts != null) {
-                boolean changed = false;
+                Map<VAccount, Map<String, String>> originals = new HashMap<>();
                 for (VAccount account : accounts) {
-                    if (account.type.equals(accountType)) {
-                        account.authTokens.values().remove(authToken);
-                        changed = true;
+                    if (account.userId == userId && accountType.equals(account.type)
+                            && account.authTokens.containsValue(authToken)) {
+                        originals.put(account, account.authTokens);
+                        account.authTokens = new HashMap<>(account.authTokens);
+                        account.authTokens.values().removeAll(java.util.Collections.singleton(authToken));
                     }
                 }
-                if (changed) {
-                    saveAllAccounts();
+                if (!originals.isEmpty() && !persistLocked(true, false)) {
+                    for (Map.Entry<VAccount, Map<String, String>> entry : originals.entrySet()) {
+                        entry.getKey().authTokens = entry.getValue();
+                    }
+                    throw new IllegalStateException("Account storage unavailable");
                 }
             }
             synchronized (authTokenRecords) {
                 Iterator<AuthTokenRecord> iterator = authTokenRecords.iterator();
                 while (iterator.hasNext()) {
                     AuthTokenRecord record = iterator.next();
-                    if (record.userId == userId && record.authTokenType.equals(accountType)
-                            && record.authToken.equals(authToken)) {
+                    if (record.userId == userId && accountType.equals(record.account.type)
+                            && authToken.equals(record.authToken)) {
                         iterator.remove();
                     }
                 }
@@ -778,10 +921,19 @@ public class VAccountManagerService extends IAccountManager.Stub {
         synchronized (accountsByUserId) {
             VAccount vAccount = getAccount(userId, accountToRename);
             if (vAccount != null) {
+                Account newAccount = new Account(newName, vAccount.type);
+                String previous = vAccount.previousName;
                 vAccount.previousName = vAccount.name;
                 vAccount.name = newName;
-                saveAllAccounts();
-                Account newAccount = new Account(vAccount.name, vAccount.type);
+                VAccountVisibility row = getAccountVisibility(userId, accountToRename);
+                if (row != null) row.name = newName;
+                if (!persistLocked(true, row != null)) {
+                    vAccount.name = accountToRename.name;
+                    vAccount.previousName = previous;
+                    if (row != null) row.name = accountToRename.name;
+                    return accountToRename;
+                }
+                vAccount.instanceId = java.util.UUID.randomUUID().toString();
                 synchronized (authTokenRecords) {
                     for (AuthTokenRecord record : authTokenRecords) {
                         if (record.userId == userId && record.account.equals(accountToRename)) {
@@ -848,7 +1000,8 @@ public class VAccountManagerService extends IAccountManager.Stub {
         return this.getAccount(userId, account.name, account.type);
     }
 
-    private boolean insertAccountIntoDatabase(int userId, Account account, String password, Bundle extras) {
+    private boolean insertAccountIntoDatabase(int userId, Account account, String password, Bundle extras,
+                                              VAccountVisibility visibility) {
         if (account == null) {
             return false;
         }
@@ -873,7 +1026,24 @@ public class VAccountManagerService extends IAccountManager.Stub {
                 accountsByUserId.put(userId, accounts);
             }
             accounts.add(vAccount);
-            saveAllAccounts();
+            List<VAccountVisibility> rows = accountsVisibilitiesByUserId.get(userId);
+            boolean newRows = rows == null;
+            if (visibility != null) {
+                if (newRows) {
+                    rows = new ArrayList<>();
+                    accountsVisibilitiesByUserId.put(userId, rows);
+                }
+                rows.add(visibility);
+            }
+            if (!persistLocked(true, visibility != null)) {
+                accounts.remove(vAccount);
+                if (accounts.isEmpty()) accountsByUserId.remove(userId);
+                if (visibility != null) {
+                    rows.remove(visibility);
+                    if (newRows) accountsVisibilitiesByUserId.remove(userId);
+                }
+                return false;
+            }
             sendAccountsChangedBroadcast(vAccount.userId);
             return true;
         }
@@ -888,18 +1058,47 @@ public class VAccountManagerService extends IAccountManager.Stub {
     private void broadcastCheckInNowIfNeed(int userId) {
         long time = System.currentTimeMillis();
         if (Math.abs(time - lastAccountChangeTime) > CHECK_IN_TIME) {
+            long previous = lastAccountChangeTime;
             lastAccountChangeTime = time;
-            saveAllAccounts();
+            if (!persistLocked(true, false)) {
+                lastAccountChangeTime = previous;
+                return;
+            }
             Intent intent = new Intent("android.server.checkin.CHECKIN_NOW");
             VActivityManagerService.get().sendBroadcastAsUser(intent, new VUserHandle(userId));
         }
     }
 
-    /**
-     * Serializing all accounts
-     */
-    private void saveAllAccounts() {
-        File accountFile = VEnvironment.getAccountConfigFile();
+    private void updateEntryLocked(Map<String, String> values, String key, String value) {
+        boolean present = values.containsKey(key);
+        String previous = values.put(key, value);
+        if (!persistLocked(true, false)) {
+            if (present) values.put(key, previous);
+            else values.remove(key);
+            throw new IllegalStateException("Account storage unavailable");
+        }
+    }
+
+    private boolean updateAuthenticatedTimeLocked(VAccount account) {
+        long previous = account.lastAuthenticatedTime;
+        account.lastAuthenticatedTime = System.currentTimeMillis();
+        if (persistLocked(true, false)) return true;
+        account.lastAuthenticatedTime = previous;
+        return false;
+    }
+
+    private boolean persistLocked(boolean accounts, boolean visibility) {
+        if (!storageReady) return false;
+        try {
+            accountFiles.commit(accounts ? marshalAccounts() : null, visibility ? marshalVisibility() : null);
+            return true;
+        } catch (IOException | RuntimeException failure) {
+            Log.w(TAG, "Account save failed: " + failure.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    private byte[] marshalAccounts() {
         Parcel dest = Parcel.obtain();
         try {
             dest.writeInt(1);
@@ -915,61 +1114,76 @@ public class VAccountManagerService extends IAccountManager.Stub {
                 account.writeToParcel(dest, 0);
             }
             dest.writeLong(lastAccountChangeTime);
-            FileOutputStream fileOutputStream = new FileOutputStream(accountFile);
-            fileOutputStream.write(dest.marshall());
-            fileOutputStream.close();
-        } catch (Exception e) {
-            e.printStackTrace();
+            return dest.marshall();
+        } finally {
+            dest.recycle();
         }
-        dest.recycle();
     }
 
-    /**
-     * Read all accounts from file.
-     */
-    private void readAllAccounts() {
-        File accountFile = VEnvironment.getAccountConfigFile();
+    private void loadAccountState() {
         refreshAuthenticatorCache(null);
-        if (accountFile.exists()) {
+        synchronized (accountsByUserId) {
+            storageReady = false;
             accountsByUserId.clear();
-            Parcel dest = Parcel.obtain();
+            accountsVisibilitiesByUserId.clear();
             try {
-                FileInputStream is = new FileInputStream(accountFile);
-                byte[] bytes = new byte[(int) accountFile.length()];
-                int readLength = is.read(bytes);
-                is.close();
-                if (readLength != bytes.length) {
-                    throw new IOException(String.format(Locale.ENGLISH, "Expect length %d, but got %d.", bytes.length, readLength));
-                }
-                dest.unmarshall(bytes, 0, bytes.length);
-                dest.setDataPosition(0);
-                dest.readInt(); // skip the magic
-                int size = dest.readInt(); // the VAccount's size we need to read
-                boolean invalid = false;
-                while (size-- > 0) {
-                    VAccount account = new VAccount(dest);
-                    VLog.d(TAG, "Reading account : " + account.type);
-                    AuthenticatorInfo info = cache.authenticators.get(account.type);
-                    if (info != null) {
-                        List<VAccount> accounts = accountsByUserId.get(account.userId);
-                        if (accounts == null) {
-                            accounts = new ArrayList<>();
-                            accountsByUserId.put(account.userId, accounts);
-                        }
-                        accounts.add(account);
-                    } else {
-                        invalid = true;
-                    }
-                }
-                lastAccountChangeTime = dest.readLong();
-                if (invalid) {
-                    saveAllAccounts();
-                }
-            } catch (Exception e) {
-                e.printStackTrace();
-            } finally {
-                dest.recycle();
+                accountFiles = new AccountFileStore(VEnvironment.getAccountConfigFile(),
+                        VEnvironment.getAccountVisibilityConfigFile());
+                accountFiles.recover();
+                boolean filtered = readAccounts(accountFiles.readAccounts());
+                readVisibilities(accountFiles.readVisibility());
+                storageReady = true;
+                if (filtered) persistLocked(true, false);
+            } catch (IOException | RuntimeException failure) {
+                // Never publish or overwrite a partially read account database.
+                accountsByUserId.clear();
+                accountsVisibilitiesByUserId.clear();
+                Log.w(TAG, "Account load failed: " + failure.getClass().getSimpleName());
             }
+        }
+    }
+
+    private static int readHeader(Parcel parcel, byte[] bytes) throws IOException {
+        if (bytes.length < 16) throw new IOException("Short account file");
+        parcel.unmarshall(bytes, 0, bytes.length);
+        parcel.setDataPosition(0);
+        if (parcel.readInt() != 1) throw new IOException("Unsupported account data");
+        return readCount(parcel);
+    }
+
+    private static int readCount(Parcel parcel) throws IOException {
+        int count = parcel.readInt();
+        if (count < 0 || count > (parcel.dataAvail() - 8) / 4) throw new IOException("Invalid count");
+        return count;
+    }
+
+    private boolean readAccounts(byte[] bytes) throws IOException {
+        if (bytes == null) return false;
+        Parcel dest = Parcel.obtain();
+        try {
+            int size = readHeader(dest, bytes);
+            boolean filtered = false;
+            for (int i = 0; i < size; i++) {
+                VAccount account = new VAccount(dest);
+                if (TextUtils.isEmpty(account.type) || TextUtils.isEmpty(account.name)) {
+                    throw new IOException("Invalid account data");
+                }
+                if (cache.authenticators.get(account.type) == null) {
+                    filtered = true;
+                    continue;
+                }
+                List<VAccount> accounts = accountsByUserId.get(account.userId);
+                if (accounts == null) {
+                    accounts = new ArrayList<>();
+                    accountsByUserId.put(account.userId, accounts);
+                }
+                accounts.add(account);
+            }
+            if (dest.dataAvail() != 8) throw new IOException("Invalid account trailer");
+            lastAccountChangeTime = dest.readLong();
+            return filtered;
+        } finally {
+            dest.recycle();
         }
     }
 
@@ -1026,45 +1240,30 @@ public class VAccountManagerService extends IAccountManager.Stub {
     }
 
     @TargetApi(Build.VERSION_CODES.O)
-    private boolean removeAccountVisibility(int userId, Account account) {
+    private boolean removeAccountVisibilityLocked(int userId, Account account) {
         List<VAccountVisibility> list = this.accountsVisibilitiesByUserId.get(userId);
         if (list != null) {
+            boolean changed = false;
             Iterator<VAccountVisibility> it = list.iterator();
             while (it.hasNext()) {
                 VAccountVisibility vAccountVisibility = it.next();
                 if (userId == vAccountVisibility.userId && TextUtils.equals(vAccountVisibility.name, account.name) && TextUtils.equals(account.type, vAccountVisibility.type)) {
                     it.remove();
-                    saveAllAccountVisibilities();
-                    sendAccountsChangedBroadcast(userId);
-                    return true;
+                    changed = true;
                 }
             }
+            return changed;
         }
         return false;
-    }
-
-    @TargetApi(Build.VERSION_CODES.O)
-    private boolean renameAccountVisibility(int userId, Account account, String name) {
-        synchronized (this.accountsVisibilitiesByUserId) {
-            VAccountVisibility accountVisibility = getAccountVisibility(userId, account);
-            if (accountVisibility != null) {
-                accountVisibility.name = name;
-                saveAllAccountVisibilities();
-                sendAccountsChangedBroadcast(userId);
-                return true;
-            }
-            return false;
-        }
     }
 
     @Override
     @TargetApi(Build.VERSION_CODES.O)
     public Map<String, Integer> getPackagesAndVisibilityForAccount(int userId, Account account) {
-        VAccountVisibility accountVisibility = getAccountVisibility(userId, account);
-        if (accountVisibility != null) {
-            return accountVisibility.visibility;
+        synchronized (accountsByUserId) {
+            VAccountVisibility row = getAccountVisibility(userId, account);
+            return row == null ? null : new HashMap<>(row.visibility);
         }
-        return null;
     }
 
     @Override
@@ -1073,75 +1272,60 @@ public class VAccountManagerService extends IAccountManager.Stub {
         if (account == null) {
             throw new IllegalArgumentException("account is null");
         }
-        boolean insertAccountIntoDatabase = insertAccountIntoDatabase(userId, account, password, extras);
-        insertAccountVisibilityIntoDatabase(userId, account, visibility);
-        return insertAccountIntoDatabase;
+        return insertAccountIntoDatabase(userId, account, password, extras,
+                new VAccountVisibility(userId, account, visibility));
     }
 
     @Override
     @TargetApi(Build.VERSION_CODES.O)
     public boolean setAccountVisibility(int userId, Account account, String packageName, int newVisibility) {
-        VAccountVisibility accountVisibility = getAccountVisibility(userId, account);
-        if (accountVisibility == null) {
-            return false;
+        synchronized (accountsByUserId) {
+            VAccountVisibility accountVisibility = getAccountVisibility(userId, account);
+            if (accountVisibility == null) return false;
+            boolean present = accountVisibility.visibility.containsKey(packageName);
+            Integer previous = accountVisibility.visibility.put(packageName, newVisibility);
+            if (!persistLocked(false, true)) {
+                if (present) accountVisibility.visibility.put(packageName, previous);
+                else accountVisibility.visibility.remove(packageName);
+                return false;
+            }
+            sendAccountsChangedBroadcast(userId);
+            return true;
         }
-        accountVisibility.visibility.put(packageName, newVisibility);
-        saveAllAccountVisibilities();
-        sendAccountsChangedBroadcast(userId);
-        return true;
     }
 
     @Override
     @TargetApi(Build.VERSION_CODES.O)
     public int getAccountVisibility(int userId, Account account, String packageName) {
-        VAccountVisibility accountVisibility = getAccountVisibility(userId, account);
-        if (accountVisibility == null || !accountVisibility.visibility.containsKey(packageName)) {
-            return 0;
+        synchronized (accountsByUserId) {
+            VAccountVisibility row = getAccountVisibility(userId, account);
+            if (row == null || !row.visibility.containsKey(packageName)) return 0;
+            return row.visibility.get(packageName);
         }
-        return accountVisibility.visibility.get(packageName);
     }
 
     @Override
     @TargetApi(Build.VERSION_CODES.O)
     public Map<Account, Integer> getAccountsAndVisibilityForPackage(int userId, String packageName, String accountType) {
         Map<Account, Integer> hashMap = new HashMap<>();
-        for (Account account : getAccountList(userId, accountType)) {
-            VAccountVisibility accountVisibility = getAccountVisibility(userId, account);
-            if (accountVisibility != null && accountVisibility.visibility.containsKey(packageName)) {
-                hashMap.put(account, accountVisibility.visibility.get(packageName));
+        synchronized (accountsByUserId) {
+            for (Account account : getAccountList(userId, accountType)) {
+                VAccountVisibility accountVisibility = getAccountVisibility(userId, account);
+                if (accountVisibility != null && accountVisibility.visibility.containsKey(packageName)) {
+                    hashMap.put(account, accountVisibility.visibility.get(packageName));
+                }
             }
         }
         return hashMap;
     }
 
-    @TargetApi(Build.VERSION_CODES.O)
-    private boolean insertAccountVisibilityIntoDatabase(int userId, Account account, Map<String, Integer> map) {
-        if (account == null) {
-            return false;
-        }
-        synchronized (this.accountsVisibilitiesByUserId) {
-            VAccountVisibility vAccountVisibility = new VAccountVisibility(userId, account, map);
-            List<VAccountVisibility> list = this.accountsVisibilitiesByUserId.get(userId);
-            if (list == null) {
-                list = new ArrayList<>();
-                this.accountsVisibilitiesByUserId.put(userId, list);
-            }
-            list.add(vAccountVisibility);
-            saveAllAccountVisibilities();
-            sendAccountsChangedBroadcast(vAccountVisibility.userId);
-        }
-        return true;
-    }
-
-    @TargetApi(Build.VERSION_CODES.O)
-    private void saveAllAccountVisibilities() {
-        File accountVisibilityConfigFile = VEnvironment.getAccountVisibilityConfigFile();
+    private byte[] marshalVisibility() {
         Parcel obtain = Parcel.obtain();
         try {
             obtain.writeInt(1);
             obtain.writeInt(accountsVisibilitiesByUserId.size());
             for (int i = 0; i < this.accountsVisibilitiesByUserId.size(); i++) {
-                obtain.writeInt(i);
+                obtain.writeInt(accountsVisibilitiesByUserId.keyAt(i));
                 List<VAccountVisibility> list = this.accountsVisibilitiesByUserId.valueAt(i);
                 if (list == null) {
                     obtain.writeInt(0);
@@ -1153,47 +1337,32 @@ public class VAccountManagerService extends IAccountManager.Stub {
                 }
             }
             obtain.writeLong(this.lastAccountChangeTime);
-            FileOutputStream fileOutputStream = new FileOutputStream(accountVisibilityConfigFile);
-            fileOutputStream.write(obtain.marshall());
-            fileOutputStream.close();
-        } catch (Exception e) {
-            e.printStackTrace();
+            return obtain.marshall();
+        } finally {
+            obtain.recycle();
         }
-        obtain.recycle();
     }
 
-    @TargetApi(Build.VERSION_CODES.O)
-    private void readAllAccountVisibilities() {
-        File accountVisibilityConfigFile = VEnvironment.getAccountVisibilityConfigFile();
+    private void readVisibilities(byte[] bytes) throws IOException {
+        if (bytes == null) return;
         Parcel dest = Parcel.obtain();
-        if (accountVisibilityConfigFile.exists()) {
-            try {
-                FileInputStream is = new FileInputStream(accountVisibilityConfigFile);
-                byte[] bytes = new byte[(int) accountVisibilityConfigFile.length()];
-                int readLength = is.read(bytes);
-                is.close();
-                if (readLength != bytes.length) {
-                    throw new IOException(String.format("Expect length %d, but got %d.", bytes.length, readLength));
+        try {
+            int userCount = readHeader(dest, bytes);
+            for (int i = 0; i < userCount; i++) {
+                int userId = dest.readInt();
+                int count = readCount(dest);
+                List<VAccountVisibility> list = new ArrayList<>();
+                accountsVisibilitiesByUserId.put(userId, list);
+                for (int j = 0; j < count; j++) {
+                    list.add(new VAccountVisibility(dest));
                 }
-                dest.unmarshall(bytes, 0, bytes.length);
-                dest.setDataPosition(0);
-                int version = dest.readInt();
-                int userCount = dest.readInt();
-                for (int i = 0; i < userCount; i++) {
-                    int userId = dest.readInt();
-                    int count = dest.readInt();
-                    List<VAccountVisibility> list = new ArrayList<>();
-                    accountsVisibilitiesByUserId.put(userId, list);
-                    for (int j = 0; j < count; j++) {
-                        list.add(new VAccountVisibility(dest));
-                    }
-                }
-                this.lastAccountChangeTime = dest.readLong();
-            } catch (Throwable e) {
-                e.printStackTrace();
             }
+            if (dest.dataAvail() != 8) throw new IOException("Invalid visibility trailer");
+            long visibilityTime = dest.readLong();
+            lastAccountChangeTime = Math.max(lastAccountChangeTime, visibilityTime);
+        } finally {
+            dest.recycle();
         }
-        dest.recycle();
     }
 
     @TargetApi(Build.VERSION_CODES.O)
@@ -1453,8 +1622,7 @@ public class VAccountManagerService extends IAccountManager.Stub {
                     synchronized (accountsByUserId) {
                         VAccount account = getAccount(mUserId, mAccountName, mAuthenticatorInfo.desc.type);
                         if (needUpdate && account != null) {
-                            account.lastAuthenticatedTime = System.currentTimeMillis();
-                            saveAllAccounts();
+                            updateAuthenticatedTimeLocked(account);
                         }
                         if (mAuthDetailsRequired) {
                             long lastAuthenticatedTime = -1;

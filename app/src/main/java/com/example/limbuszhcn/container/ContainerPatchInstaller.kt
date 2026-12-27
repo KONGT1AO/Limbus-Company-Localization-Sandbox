@@ -1,5 +1,6 @@
 package com.example.limbuszhcn.container
 
+import com.example.limbuszhcn.ProgressPhase
 import com.example.limbuszhcn.TaskReporter
 
 import com.example.limbuszhcn.gamefs.GameStorage
@@ -150,11 +151,11 @@ class ContainerPatchInstaller(
         var candidateFiles = 0
         var availableFiles = 0
         val indexCompiler = TranslationIndexCompiler()
-        TaskReporter.stage("正在查找日文资源")
+        TaskReporter.stage(ProgressPhase.Find)
         val caseInsensitiveJp = buildCaseInsensitiveJapaneseLookup()
         var processed = 0
         manifest.entries.forEach { entry ->
-            TaskReporter.files("正在匹配汉化索引", processed++, manifest.entries.size)
+            TaskReporter.files(ProgressPhase.Match, processed++, manifest.entries.size)
             val source = patchDirectory.resolve(entry.cachePath).toAbsolutePath().normalize()
             if (!source.isRegularFile() || !source.name.endsWith(".json", ignoreCase = true)) {
                 return@forEach
@@ -176,8 +177,8 @@ class ContainerPatchInstaller(
                 activeFiles += 1
             }
         }
-        TaskReporter.files("正在匹配汉化索引", processed, manifest.entries.size)
-        TaskReporter.stage("正在编译汉化索引")
+        TaskReporter.files(ProgressPhase.Match, processed, manifest.entries.size)
+        TaskReporter.stage(ProgressPhase.Compile)
         // The production path is runtime-only. Stale merged-file redirects must not survive an
         // upgrade from the earlier experiment.
         Files.deleteIfExists(activeRedirectFile())
@@ -195,7 +196,7 @@ class ContainerPatchInstaller(
         val previousIndexAvailable = activeIndexPointer().isRegularFile()
         val activated = resourcesReady && compiledIndex.uniqueEntries.isNotEmpty()
         if (activated) {
-            TaskReporter.stage("正在写入并激活索引")
+            TaskReporter.stage(ProgressPhase.Activate)
             val activeIndex = TranslationIndexStore(indexRoot()).activate(compiledIndex)
             saveJapaneseResourcesFingerprint()
             runCatching {
@@ -341,7 +342,7 @@ class ContainerPatchInstaller(
             val fpFile = indexRoot().resolve(JP_FINGERPRINT_FILE)
             if (fpFile.isRegularFile()) fpFile.readText(Charsets.UTF_8).trim() else ""
         }.getOrDefault("")
-        return savedFp != computeJapaneseFingerprint(jpPaths)
+        return savedFp != computeJapaneseFingerprint(jpPaths, report = true)
     }
 
     /**
@@ -369,15 +370,17 @@ class ContainerPatchInstaller(
         }
     }
 
-    private fun computeJapaneseFingerprint(jpPaths: List<String>): String {
+    private fun computeJapaneseFingerprint(jpPaths: List<String>, report: Boolean = false): String {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
-        jpPaths.forEach { p ->
+        jpPaths.forEachIndexed { index, p ->
+            if (report) TaskReporter.files(ProgressPhase.Fingerprint, index, jpPaths.size)
             digest.update(p.toByteArray(Charsets.UTF_8))
             val f = java.io.File(p)
             if (f.isFile) {
                 digest.update(":${f.length()}:${f.lastModified()}\n".toByteArray(Charsets.UTF_8))
             }
         }
+        if (report) TaskReporter.files(ProgressPhase.Fingerprint, jpPaths.size, jpPaths.size)
         val hex = digest.digest().take(8).joinToString("") { "%02x".format(it) }
         return "${jpPaths.size}:$hex"
     }

@@ -50,6 +50,7 @@ import com.lody.virtual.client.env.VirtualRuntime;
 import com.lody.virtual.client.fixer.ContextFixer;
 import com.lody.virtual.client.hook.base.MethodInvocationStub;
 import com.lody.virtual.client.hook.delegate.AppInstrumentation;
+import com.lody.virtual.client.hook.delegate.LimbusGameSessionTracker;
 import com.lody.virtual.client.hook.proxies.pm.PackageManagerStub;
 import com.lody.virtual.client.hook.providers.ProviderHook;
 import com.lody.virtual.client.hook.proxies.am.HCallbackStub;
@@ -994,7 +995,7 @@ public final class VClient extends IVClient.Stub {
                 if (LIMBUS_PACKAGE_NAME.equals(activity.getPackageName())) {
                     ClientConfig config = getClientConfig();
                     int vpid = config != null ? config.vpid : 0;
-                    com.lody.virtual.client.hook.delegate.LimbusGameSessionTracker.get().onActivityCreated(activity, vpid);
+                    LimbusGameSessionTracker.get().onActivityEntered(activity, vpid, true);
                 }
             }
             @Override
@@ -1015,8 +1016,9 @@ public final class VClient extends IVClient.Stub {
                     }
                     ClientConfig config = getClientConfig();
                     int vpid = config != null ? config.vpid : 0;
-                    com.lody.virtual.client.hook.delegate.LimbusGameSessionTracker.get().onActivityResumed(activity, vpid);
-                    requestLimbusGameGuard(activity);
+                    if (LimbusGameSessionTracker.get().onActivityEntered(activity, vpid, false)) {
+                        requestLimbusGameGuard(activity);
+                    }
                     return;
                 }
                 //检测截屏权限
@@ -1039,8 +1041,8 @@ public final class VClient extends IVClient.Stub {
             public void onActivitySaveInstanceState(Activity activity, Bundle bundle) { }
             @Override
             public void onActivityDestroyed(Activity activity) {
-                if (LIMBUS_PACKAGE_NAME.equals(activity.getPackageName())) {
-                    com.lody.virtual.client.hook.delegate.LimbusGameSessionTracker.get().onActivityDestroyed(activity);
+                if (LIMBUS_PACKAGE_NAME.equals(activity.getPackageName())
+                        && LimbusGameSessionTracker.get().onActivityDestroyed(activity)) {
                     ClientConfig config = getClientConfig();
                     int vpid = config != null ? config.vpid : 0;
                     ShadowService.stopLimbusGameGuard(activity.getApplicationContext(), vpid);

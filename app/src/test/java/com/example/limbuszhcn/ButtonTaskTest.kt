@@ -28,38 +28,38 @@ class ButtonTaskTest {
         }
     }
 
-    @Test fun downloadKeepsPercentInButtonAndSpeedAboveIt() {
+    @Test fun downloadShowsOverallPercentAndKeepsMeasuredSpeedAboveIt() {
         val update = TaskProgress("下载", 1024, 4096, "B", 512)
         for (kind in listOf(TaskKind.Full, TaskKind.Incremental)) {
             val task = ButtonTask(kind, true)
-            assertTrue(task.label(update).contains(kind.title))
-            assertTrue(task.label(update).contains("25%"))
-            val hint = task.hint(update, "")
+            assertTrue(task.label(update, 20).contains(kind.title))
+            assertTrue(task.label(update, 20).contains("20%"))
+            val hint = task.hint(update, "", 20)
             assertTrue(hint.contains("512 B/s"))
             assertTrue(hint.contains("剩余 6 秒"))
             assertFalse(hint.contains('\n') || hint.contains('%'))
-            assertFalse(task.label(update.copy(total = -1)).contains('%'))
-            assertFalse(task.hint(update.copy(total = -1), "").contains("剩余"))
+            assertTrue(task.label(update.copy(total = -1), 17).contains("17%"))
+            assertFalse(task.hint(update.copy(total = -1), "", 17).contains("剩余"))
         }
     }
 
-    @Test fun compilationAndLaunchDoNotClaimABytePercentage() {
+    @Test fun compilationAndLaunchUseTheOverallPercentageOnce() {
         val compiling = TaskProgress("正在编译汉化索引")
-        assertEquals("正在编译汉化索引…", ButtonTask(TaskKind.Incremental, true).label(compiling))
+        assertEquals("正在编译汉化索引  96%", ButtonTask(TaskKind.Incremental, true).label(compiling, 96))
         val matching = TaskProgress("正在匹配汉化索引", 10, 20, "项", launchStep = 3)
         val task = ButtonTask(TaskKind.Restart, true)
-        assertFalse(task.label(matching).contains('%'))
-        assertEquals("重启游戏 · 步骤 3/4 · 10 / 20 项", task.hint(matching, ""))
+        assertFalse(task.label(matching, 70).contains('%'))
+        assertEquals("重启游戏 · 70% · 10 / 20 项", task.hint(matching, "", 70))
     }
 
     @Test fun outcomeOverridesLastMeasuredProgressAndKeepsRestartHint() {
         val update = TaskProgress("下载", 10, 10, "B")
         val task = ButtonTask(TaskKind.Full, true)
         val done = task.copy(outcome = TaskOutcome.Success)
-        assertEquals("汉化更新完成", done.label(update))
-        assertEquals("重启后生效", done.hint(update, "重启后生效"))
-        assertEquals("处理失败", task.copy(outcome = TaskOutcome.Failed).label(update))
-        assertEquals("已取消", task.copy(outcome = TaskOutcome.Cancelled).label(update))
+        assertEquals("汉化更新完成", done.label(update, 100))
+        assertEquals("重启后生效", done.hint(update, "重启后生效", 100))
+        assertEquals("处理失败", task.copy(outcome = TaskOutcome.Failed).label(update, 99))
+        assertEquals("已取消", task.copy(outcome = TaskOutcome.Cancelled).label(update, 99))
     }
 
     @Test fun completionFillsThenDrawsThenRestores() {

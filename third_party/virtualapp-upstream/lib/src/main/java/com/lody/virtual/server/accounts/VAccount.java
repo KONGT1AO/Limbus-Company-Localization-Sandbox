@@ -23,6 +23,8 @@ public class VAccount implements Parcelable {
             return new VAccount[size];
         }
     };
+    // Valid for this instance only. Never write to Parcel or disk.
+    String instanceId = java.util.UUID.randomUUID().toString();
     public int userId;
     public String name;
     public String previousName;

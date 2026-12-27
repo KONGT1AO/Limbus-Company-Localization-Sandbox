@@ -2,6 +2,9 @@
 #include "LimbusTextLayoutPolicy.h"
 #include "LimbusStoryRuby.h"
 #include "LimbusStorySubtitle.h"
+#include "LimbusEventParagraphs.h"
+#include "LimbusStatusTrace.h"
+#include "LimbusBattleStatusLabel.h"
 #include "LimbusTranslationProvenance.h"
 #include "../Substrate/SubstrateHook.h"
 
@@ -15,10 +18,12 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <list>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,12 +31,15 @@
 #include <time.h>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include <unistd.h>
 
 #define LT_TAG "LimbusTranslation"
 #define LT_LOGI(...) __android_log_print(ANDROID_LOG_INFO, LT_TAG, __VA_ARGS__)
 #define LT_LOGW(...) __android_log_print(ANDROID_LOG_WARN, LT_TAG, __VA_ARGS__)
+
+#include "LimbusEgoTrace.h"
 
 namespace {
 
@@ -58,15 +66,20 @@ std::unordered_map<std::string, std::string> g_terms;
 std::unordered_map<std::string, std::string> g_fallback_index;
 // 带稳定对象 ID 的精确映射：ID、字段名与原文组成上下文键，优先于全局字符串索引。
 std::unordered_map<std::string, std::string> g_context_index;
+std::unordered_set<std::string> g_mirror_theme_titles;
+limbus_event::Paragraphs g_event_paragraphs;
 // 小贴士表按资源名和数字 ID 保存兼容译文，兼容游戏更新后仍被调用的旧版原文。
 std::unordered_map<std::string, std::string> g_battle_hint_index;
 // 关键词词典 ID 到中文显示名的自动映射，例如 HowlingCocoonAlly。
 std::unordered_map<std::string, std::string> g_keyword_alias_index;
 // 关键词词典的日文显示名到中文显示名映射，只用于 TMP 富文本可见文本节点。
 std::unordered_map<std::string, std::string> g_keyword_name_index;
+limbus_status::Names g_chinese_status_names;
 // 部分人格列表会把汉化包标题中的换行压成空格或直接移除；该索引只保存由包内译文
 // 推导出的原始分行，让运行时兼容不同页面，而无需硬编码任何人格名称或译文。
 std::unordered_map<std::string, std::string> g_package_line_breaks;
+// 仅补充已确认的窄卡片，避免把同名宽标题强制拆行。
+std::unordered_map<std::string, std::string> g_card_title_line_breaks;
 // 多行原文被剧本演出按 \n 拆分并拼接衔接省略号时，保存各行片段到对应中文分段的无歧义映射。
 std::unordered_map<std::string, std::string> g_line_fragment_index;
 struct TermTrieNode {
@@ -145,8 +158,33 @@ struct LoadingHintStyle {
     float original_spacing = 0.0f;
 };
 
+// Only the five tracked mirror reward labels use this state. No deferred callbacks.
+struct MirrorRewardRetry {
+    std::string text;
+    void *font = nullptr;  // Identity only, never dereferenced.
+    int32_t vertices = 0;
+    int64_t last_ns = 0;
+    unsigned attempts = 0;
+
+    bool allow(const std::string &value, void *face, int32_t count, int64_t now) {
+        static constexpr int64_t delay_ms[] = {0, 0, 16, 50, 100, 250};
+        if (text != value || font != face || vertices != count ||
+            now <= 0 || last_ns <= 0 || now < last_ns) {
+            text = value;
+            font = face;
+            vertices = count;
+            attempts = 0;
+        }
+        if (attempts >= 2 && now - last_ns < delay_ms[attempts] * 1000000LL) return false;
+        last_ns = now;
+        if (attempts < 5) ++attempts;
+        return true;
+    }
+};
+
 struct TmpComponentState {
     uintptr_t instance_weak_handle = 0;
+    uint64_t owner_generation = 0;
     void *font = nullptr;
     uintptr_t font_weak_handle = 0;
     std::string font_name;
@@ -189,17 +227,35 @@ struct TmpComponentState {
     void *translated_material_font = nullptr;
     uintptr_t translated_material_font_weak_handle = 0;
     bool use_regular_title_font = false;
+    bool identity_detail_title = false;
     LoadingHintStyle loading_hint;
     bool use_battle_winrate_bold = false;
     bool preserve_source_outline = false;
     bool preserve_special_effect = false;
+    bool skill_voice = false;
     std::string known_text_kind;
+    MirrorRewardRetry mirror_retry;
+
+    void track_reward_label(const char *kind) {
+        const char *label = kind ? kind : "";
+        if (known_text_kind != label) {
+            known_text_kind = label;
+            mirror_retry = {};
+        }
+    }
 };
 std::unordered_map<void *, TmpComponentState> g_original_tmp_states;
 // Source material presets can be shared by several TMP components and are
 // mutated in place after set_text. Track each weak component owner so later
 // colour/float changes can be mirrored to the correct Chinese clone.
-std::unordered_map<void *, std::vector<uintptr_t>> g_source_material_owners;
+struct MaterialOwner {
+    void *instance;
+    uint64_t generation;
+};
+// Guarded by g_font_state_lock. An index entry never owns or resolves a GC handle.
+uint64_t g_next_owner_generation = 0;
+std::unordered_map<void *, std::vector<MaterialOwner>> g_source_material_owners;
+std::unordered_map<uint64_t, std::vector<void *>> g_owner_materials;
 struct UiComponentState {
     uintptr_t instance_weak_handle = 0;
     void *font = nullptr;
@@ -439,9 +495,7 @@ const void *g_tmp_get_margin_info = nullptr;
 const void *g_tmp_set_margin_info = nullptr;
 const void *g_tmp_get_alpha_info = nullptr;
 const void *g_tmp_set_alpha_info = nullptr;
-const void *g_tmp_get_max_visible_info = nullptr;
 const void *g_tmp_set_max_visible_info = nullptr;
-const void *g_tmp_get_first_visible_info = nullptr;
 const void *g_tmp_set_first_visible_info = nullptr;
 const void *g_tmp_get_text_color_info = nullptr;
 const void *g_tmp_set_text_color_info = nullptr;
@@ -477,7 +531,6 @@ const void *g_component_get_transform_info = nullptr;
 const void *g_component_get_game_object_info = nullptr;
 const void *g_game_object_get_active_in_hierarchy_info = nullptr;
 const void *g_transform_get_parent_info = nullptr;
-const void *g_tmp_get_text_info_info = nullptr;
 const void *g_tmp_get_mesh_info = nullptr;
 const void *g_tmp_get_text_value_info = nullptr;
 const void *g_material_get_float_info = nullptr;
@@ -1033,15 +1086,79 @@ std::string wrap_skill_title_two_lines(const std::string &text) {
     return text.substr(0, split_offset) + "\n" + text.substr(split_offset);
 }
 
-void register_source_material_owner(void *material, uintptr_t instance_handle) {
-    if (material == nullptr || instance_handle == 0) return;
-    pthread_mutex_lock(&g_font_state_lock);
+// All registration changes are committed together with the TMP state under g_font_state_lock.
+void register_source_material_owner_locked(void *material, void *instance,
+                                           const TmpComponentState &state) {
+    if (!material || !state.instance_weak_handle || !state.owner_generation) return;
     auto &owners = g_source_material_owners[material];
-    if (std::find(owners.begin(), owners.end(), instance_handle) == owners.end()) {
-        if (owners.size() >= 64) owners.erase(owners.begin());
-        owners.push_back(instance_handle);
+    for (const auto &owner : owners) {
+        if (owner.generation == state.owner_generation) return;
     }
-    pthread_mutex_unlock(&g_font_state_lock);
+    if (owners.size() >= 64) {
+        auto oldest = g_owner_materials.find(owners.front().generation);
+        if (oldest != g_owner_materials.end()) {
+            auto &keys = oldest->second;
+            keys.erase(std::remove(keys.begin(), keys.end(), material), keys.end());
+            if (keys.empty()) g_owner_materials.erase(oldest);
+        }
+        owners.erase(owners.begin());
+    }
+    owners.push_back({instance, state.owner_generation});
+    g_owner_materials[state.owner_generation].push_back(material);
+}
+
+void erase_material_owner_locked(void *material, uint64_t generation) {
+    auto registered = g_source_material_owners.find(material);
+    if (registered == g_source_material_owners.end()) return;
+    auto &owners = registered->second;
+    owners.erase(std::remove_if(owners.begin(), owners.end(), [&](const MaterialOwner &owner) {
+        return owner.generation == generation;
+    }), owners.end());
+    if (owners.empty()) g_source_material_owners.erase(registered);
+}
+
+void unregister_source_material_owner_locked(const TmpComponentState &state) {
+    const auto links = g_owner_materials.find(state.owner_generation);
+    if (links == g_owner_materials.end()) return;
+    for (void *material : links->second) {
+        erase_material_owner_locked(material, state.owner_generation);
+    }
+    g_owner_materials.erase(links);
+}
+
+// Inspect the committed pair: either weak-handle allocation may have failed.
+// Keep unchanged links in place to preserve the shared preset's eviction order.
+void update_material_owner_locked(void *material, void *instance,
+                                  const TmpComponentState &state,
+                                  void *old_source, void *old_shared) {
+    if (material != state.source_material && material != state.shared_material) return;
+    register_source_material_owner_locked(material, instance, state);
+    if (old_source == state.source_material && old_shared == state.shared_material) return;
+    const auto links = g_owner_materials.find(state.owner_generation);
+    if (links == g_owner_materials.end()) return;
+
+    static uint64_t changes = 0, removed = 0, kept_shared = 0;
+    const uint64_t previous_removed = removed;
+    auto &keys = links->second;
+    keys.erase(std::remove_if(keys.begin(), keys.end(), [&](void *key) {
+        if (key == state.source_material) return false;
+        if (key == state.shared_material) {
+            ++kept_shared;
+            return false;
+        }
+        erase_material_owner_locked(key, state.owner_generation);
+        ++removed;
+        return true;
+    }), keys.end());
+    ++changes;
+    if (changes == 1 || (!previous_removed && removed) || changes % 256 == 0) {
+        LT_LOGI("Material owner cleanup changes=%llu removed=%llu keptShared=%llu"
+                " materials=%zu owners=%zu",
+                static_cast<unsigned long long>(changes),
+                static_cast<unsigned long long>(removed),
+                static_cast<unsigned long long>(kept_shared),
+                g_source_material_owners.size(), g_owner_materials.size());
+    }
 }
 
 bool has_source_material_owners(void *material) {
@@ -1058,6 +1175,10 @@ void request_tmp_rebuild(void *instance) {
     pthread_mutex_lock(&g_font_state_lock);
     if (g_pending_tmp_rebuilds.size() >= 512) g_pending_tmp_rebuilds.clear();
     g_pending_tmp_rebuilds.insert(instance);
+    auto saved = g_original_tmp_states.find(instance);
+    if (saved != g_original_tmp_states.end() && !saved->second.known_text_kind.empty()) {
+        saved->second.mirror_retry = {};
+    }
     pthread_mutex_unlock(&g_font_state_lock);
 }
 
@@ -1089,6 +1210,7 @@ void prune_dead_tmp_component_states_locked() {
             ++entry;
             continue;
         }
+        unregister_source_material_owner_locked(state);
         release_object_handle(state.font_weak_handle);
         release_object_handle(state.shared_material_weak_handle);
         release_object_handle(state.source_material_weak_handle);
@@ -1635,7 +1757,8 @@ bool translate_colored_exact_spans(
 
 bool translate_embedded_terms(
         const std::string &source, std::string *output,
-        const std::vector<limbus_translation_guard::ProtectedSpan> *protected_spans = nullptr) {
+        const std::vector<limbus_translation_guard::ProtectedSpan> *protected_spans = nullptr,
+        bool bracketed_only = false) {
     if (g_term_trie.size() <= 1 || looks_like_translated_chinese_prose(source)) {
         return false;
     }
@@ -1644,7 +1767,8 @@ bool translate_embedded_terms(
     bool changed = false;
     size_t protected_index = 0;
     for (size_t offset = 0; offset < source.size();) {
-        const size_t separator_end = invisible_term_separator_end(source, offset);
+        const size_t separator_end = bracketed_only ? offset :
+                                     invisible_term_separator_end(source, offset);
         if (separator_end != offset) {
             offset = separator_end;
             continue;
@@ -1673,6 +1797,11 @@ bool translate_embedded_terms(
                 continue;
             }
         }
+        // 人名兜底后的普通正文可能已经是中文，只补完整的 [条件]。
+        if (bracketed_only && source[offset] != '[') {
+            output->push_back(source[offset++]);
+            continue;
+        }
         size_t node = 0;
         size_t best_end = offset;
         const std::string *best_source = nullptr;
@@ -1691,7 +1820,8 @@ bool translate_embedded_terms(
             auto child = g_term_trie[node].children.find(byte);
             if (child == g_term_trie[node].children.end()) break;
             node = child->second;
-            if (g_term_trie[node].translation != nullptr) {
+            if (g_term_trie[node].translation != nullptr &&
+                (!bracketed_only || source[cursor] == ']')) {
                 best_source = g_term_trie[node].source;
                 best = g_term_trie[node].translation;
                 best_end = cursor + 1;
@@ -2560,17 +2690,36 @@ bool translate_exact_ui_text(const std::string &source, std::string *translation
  */
 std::string replace_all_substrings(const std::string &input,
                                    const std::string &needle,
-                                   const std::string &replacement) {
+                                   const std::string &replacement,
+                                   bool skip_tag_attributes = false) {
     if (needle.empty()) return input;
     std::string output;
     output.reserve(input.size());
     size_t start = 0;
+    size_t tag = skip_tag_attributes ? input.find('<') : std::string::npos;
     while (true) {
         size_t pos = input.find(needle, start);
         if (pos == std::string::npos) {
             output.append(input, start, std::string::npos);
             break;
         }
+        // 人名也可能出现在 link ID 或 sprite 属性中，不能改变点击目标或图标。
+        bool in_tag = false;
+        while (tag < pos) {
+            if (static_cast<unsigned char>(input[tag + 1]) >= 0x80) {
+                tag = input.find('<', tag + 1);
+                continue;
+            }
+            const size_t end = input.find('>', tag + 1);
+            tag = end == std::string::npos ? end : input.find('<', end + 1);
+            if (end != std::string::npos && end >= pos) {
+                output.append(input, start, end + 1 - start);
+                start = end + 1;
+                in_tag = true;
+                break;
+            }
+        }
+        if (in_tag) continue;
         output.append(input, start, pos - start);
         output.append(replacement);
         start = pos + needle.size();
@@ -2762,10 +2911,20 @@ bool translate_sinner_formatted_text(const std::string &source,
         for (const SinnerNamePair &pair : kSinnerNames) {
             if (strcmp(pair.jp, pair.zh) == 0) continue;
             if (replaced.find(pair.jp) != std::string::npos) {
-                replaced = replace_all_substrings(replaced, pair.jp, pair.zh);
+                replaced = replace_all_substrings(replaced, pair.jp, pair.zh, true);
             }
         }
         if (replaced != source && !contains_japanese_kana(replaced)) {
+            // 罪人名可能是整段唯一的假名。其余纯汉字链接名和条件仍可能是日文。
+            std::string localized;
+            if (translate_rich_text_keyword_names(replaced, &localized)) {
+                replaced.swap(localized);
+            }
+            if (replaced.find('[') != std::string::npos &&
+                translate_embedded_terms(replaced, &localized, nullptr, true)) {
+                replaced.swap(localized);
+                g_term_matches.fetch_add(1, std::memory_order_relaxed);
+            }
             *translated = std::move(replaced);
             return true;
         }
@@ -3267,12 +3426,96 @@ bool is_registered_translation_text(const std::string &text) {
     return registered;
 }
 
+// The formatter may wrap an already localized card name in a fresh rich text
+// string. Only guard the entire visible title, never a word inside other UI.
+bool protected_mirror_theme_title(const std::string &source) {
+    if (g_mirror_theme_titles.empty() || source.empty() || source.size() > 1024) return false;
+    if (g_mirror_theme_titles.count(source)) return true;
+    if (source.front() != ' ' && source.back() != ' ' &&
+        source.find('<') == std::string::npos) return false;
+    return g_mirror_theme_titles.count(trim_ascii_spaces(
+            canonicalize_rich_text_for_lookup(source))) != 0;
+}
+
+void extract_mirror_theme_titles(std::unordered_map<std::string, std::string> &context) {
+    static const std::string prefix("@mirror-theme\x1f");
+    g_mirror_theme_titles.clear();
+    for (auto it = context.begin(); it != context.end();) {
+        if (it->first.compare(0, prefix.size(), prefix) != 0) {
+            ++it;
+            continue;
+        }
+        if (!it->second.empty() && it->first.substr(prefix.size()) == it->second) {
+            const std::string visible = trim_ascii_spaces(
+                    canonicalize_rich_text_for_lookup(it->second));
+            if (!visible.empty() && !g_index.count(visible) && !g_fallback_index.count(visible))
+                g_mirror_theme_titles.insert(visible);
+        }
+        it = context.erase(it);
+    }
+}
+
 std::string translation_context_key(const std::string &prefix, const std::string &source) {
     std::string key(prefix);
     key.push_back('\x1f');
     key.append(source);
     return key;
 }
+
+// Temporary diagnostics. No text, managed references or material handles retained.
+namespace font350 {
+using namespace ::limbus_status_trace;
+
+Kind classify(const std::string &s) {
+    if (s.empty() || s.size() > 8192) return Other;
+    if (s.find("我只是，希望") != std::string::npos ||
+        s.find("究竟……是怎么回事") != std::string::npos ||
+        s.find("私はただ、全てのヒース") != std::string::npos) return Event;
+    if (s.find("投影度") != std::string::npos)
+        return s.find("每周") != std::string::npos || s.find("ウィークリー") != std::string::npos
+                ? Weekly : Pass;
+    return Other;
+}
+
+Kind classify_tmp(const std::string &s, const std::string &name, const std::string &parent) {
+    if (limbus_status::control(name, parent) && limbus_status::separator(s) != std::string::npos) {
+        const Kind k = keyword(s);
+        return k == Other ? Stack : k;
+    }
+    return s.size() <= 256 && s.find('<') != std::string::npos ?
+            classify(strip_tmp_control_tags_for_prose(s)) : classify(s);
+}
+
+const char *tag(Kind k) { return status_kind(k) ? "Font353" : "Font350"; }
+
+// Status submissions emit a single bounded line after the setter completes.
+__attribute__((format(printf, 2, 3)))
+void trace(Kind k, const char *format, ...) {
+    char line[1024];
+    va_list args;
+    va_start(args, format);
+    const int size = vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    if (size < 0) return;
+    LT_LOGI("%s %s", tag(k), line);
+    if (!status_kind(k)) return;
+    timespec wall = {};
+    clock_gettime(CLOCK_REALTIME, &wall);
+    char prefix[80];
+    snprintf(prefix, sizeof(prefix), "%lld.%03ld pid=%d Font353 ",
+             static_cast<long long>(wall.tv_sec), wall.tv_nsec / 1000000L, getpid());
+    for (char *p = line; *p; ++p) {
+        if (*p == '\n' || *p == '\r') *p = ' ';
+    }
+    limbus_trace::persist(limbus_trace::status, std::string(prefix) + line + "\n");
+}
+
+bool sample(Kind k, Group g) {
+    if (k == Other) return false;
+    static thread_local Sampling limits;
+    return limits.allow(k, g, monotonic_time_ns());
+}
+} // namespace font350
 
 void *translate_managed_string(
         void *managed_text, const std::vector<std::string> *formatter_templates = nullptr,
@@ -3292,6 +3535,14 @@ void *translate_managed_string(
             formatter_templates == nullptr ? 0 : formatter_templates->size();
     const auto probe = [&](const char *stage, const std::string &result,
                            bool translated, bool incomplete) {
+        auto kind = font350::classify(source);
+        if (kind == font350::Other && translated) kind = font350::classify(result);
+        if (font350::sample(kind, font350::Lookup)) {
+            font350::trace(kind, "%s lookup=%s bytes=%zu->%zu translated=%d context=%d formatter=%d templates=%zu incomplete=%d",
+                    font350::label(kind), stage, source.size(), result.size(), translated,
+                    translation_context != nullptr, formatter_templates != nullptr,
+                    probe_template_count, incomplete);
+        }
         log_known_text_probe(
                 probe_kind, stage, source, result, translated, incomplete,
                 probe_template_count);
@@ -3390,11 +3641,11 @@ void *translate_managed_string(
             fallback_match = g_fallback_index.find(normalized);
         }
         std::string canonical_source;
-        std::unordered_map<std::string, std::string>::const_iterator canonical_match =
-                g_rich_text_canonical_index.end();
-        bool canonical_index_match = false;
-        std::unordered_map<std::string, std::string>::const_iterator canonical_fallback =
-                g_fallback_index.end();
+        // A miss must reach the complete-title guard. End iterators from
+        // different maps are not interchangeable, even for identical keys.
+        auto canonical_match = g_rich_text_canonical_index.cend();
+        auto canonical_exact = g_index.cend();
+        auto canonical_fallback = g_fallback_index.cend();
         if (protected_spans.empty()) {
             canonical_source = compact_rich_text_lookup_key(
                     canonicalize_rich_text_for_lookup(source));
@@ -3403,12 +3654,8 @@ void *translate_managed_string(
                 // 也要允许命中富文本规范化索引；精确无标签词条已在上方先行返回，不会互相覆盖。
                 canonical_match =
                         g_rich_text_canonical_index.find(canonical_source);
-                canonical_index_match =
-                        canonical_match != g_rich_text_canonical_index.end();
-                if (!canonical_index_match && canonical_source != source) {
-                    canonical_match = g_index.find(canonical_source);
-                }
-                if (canonical_source != source) {
+                if (canonical_match == g_rich_text_canonical_index.cend() && canonical_source != source) {
+                    canonical_exact = g_index.find(canonical_source);
                     canonical_fallback = g_fallback_index.find(canonical_source);
                 }
             }
@@ -3421,11 +3668,13 @@ void *translate_managed_string(
             translated = apply_dante_line_height(fallback_match->second);
             probe_stage = "normalized-fallback-match";
             g_fallback_matches.fetch_add(1, std::memory_order_relaxed);
-        } else if (canonical_index_match || canonical_match != g_index.end() ||
-                   canonical_fallback != g_fallback_index.end()) {
-            const bool from_fallback =
-                    !canonical_index_match && canonical_match == g_index.end();
-            translated = from_fallback ? canonical_fallback->second : canonical_match->second;
+        } else if (canonical_match != g_rich_text_canonical_index.cend() ||
+                   canonical_exact != g_index.cend() || canonical_fallback != g_fallback_index.cend()) {
+            const bool from_fallback = canonical_match == g_rich_text_canonical_index.cend() &&
+                    canonical_exact == g_index.cend();
+            if (from_fallback) translated = canonical_fallback->second;
+            else if (canonical_exact != g_index.cend()) translated = canonical_exact->second;
+            else translated = canonical_match->second;
             if (source.find('<') == std::string::npos &&
                 translated.find('<') != std::string::npos) {
                 // 运行时原文已移除外壳富文本标签（如靠材质渐变上色的台词），同步输出纯文本以免破坏颜色渐变或打字机。
@@ -3457,6 +3706,17 @@ void *translate_managed_string(
         } else if (protected_spans.empty() && translate_split_line_fragment(source, &translated)) {
             probe_stage = "split-line-fragment-match";
             g_fallback_matches.fetch_add(1, std::memory_order_relaxed);
+        } else if (protected_mirror_theme_title(source)) {
+            // Exact, context and original JP fragment mappings retain priority.
+            // Reuse the normal translated-result registration, including tags.
+            translated = source;
+            probe_stage = "mirror-theme-title";
+            static std::atomic<uint64_t> guard_hits{0};
+            const auto n = guard_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 12 || n % 200 == 0)
+                LT_LOGI("Mirror theme title protected hits=%llu rich=%d bytes=%zu",
+                        static_cast<unsigned long long>(n), source.find('<') != std::string::npos,
+                        source.size());
         } else if (protected_spans.empty() &&
                    translate_rich_text_keyword_names(source, &translated)) {
             probe_stage = "rich-text-keyword-match";
@@ -5176,24 +5436,48 @@ float material_effect_ratio(
     return source_scale / target_scale;
 }
 
+bool is_info_title_control(const std::string &component, const std::string &parent) {
+    return component == "[Text]Name" && parent == "Prefab_UnitInfoPersonalityNameTag";
+}
+
+enum class InfoTitleUnderlay { Default, Personality, Ego };
+
 // Unit information can bind its title preset after set_text, then reuse the
 // same TMP object for a different preset. Always inspect the live source.
-bool should_inherit_info_title_underlay(
+InfoTitleUnderlay info_title_underlay(
         const std::string &component, const std::string &parent,
         void *source, const MaterialVisualStyle &style) {
-    if (component != "[Text]Name" || parent != "Prefab_UnitInfoPersonalityNameTag" ||
-        source == nullptr || !style.has_underlay_color || style.underlay_color[3] <= 0.001f ||
-        !style.has_face_color || style.face_color[3] <= 0.001f ||
-        std::max({style.face_color[0], style.face_color[1], style.face_color[2]}) >= 0.5f) {
-        return false;
+    if (!is_info_title_control(component, parent) || !source ||
+        !style.has_underlay_color || style.underlay_color[3] <= 0.001f) {
+        return InfoTitleUnderlay::Default;
     }
     const std::string name = read_unity_object_name(source);
-    if (name != "Corporate-Logo-Bold-ver2 SDF informationTitlePlayer" &&
-        name != "Corporate-Logo-Bold-ver2 SDF informationTitlePlayer (Instance)") {
-        return false;
-    }
+    const bool personality = name == "Corporate-Logo-Bold-ver2 SDF UnderLine" ||
+            name == "Corporate-Logo-Bold-ver2 SDF UnderLine (Instance)";
+    const bool ego = (name == "Corporate-Logo-Bold-ver2 SDF informationTitlePlayer" ||
+                      name == "Corporate-Logo-Bold-ver2 SDF informationTitlePlayer (Instance)") &&
+            style.has_face_color && style.face_color[3] > 0.001f &&
+            std::max({style.face_color[0], style.face_color[1], style.face_color[2]}) < 0.5f;
     bool enabled = false;
-    return read_material_keyword_property(source, "UNDERLAY_ON", &enabled) && enabled;
+    if ((!personality && !ego) ||
+        !read_material_keyword_property(source, "UNDERLAY_ON", &enabled) || !enabled) {
+        return InfoTitleUnderlay::Default;
+    }
+    return personality ? InfoTitleUnderlay::Personality : InfoTitleUnderlay::Ego;
+}
+
+// TMP scales underlay displacement by GradientScale * ScaleRatioC. Always
+// derive the offset from the source preset, never from a previously styled clone.
+float personality_underlay_ratio(const MaterialVisualStyle &style, void *target) {
+    float gradient = 0.0f, ratio_c = 0.0f;
+    if (!style.has_gradient_scale || !style.has_scale_ratio_c ||
+        !read_material_float_property(target, "_GradientScale", &gradient) ||
+        !read_material_float_property(target, "_ScaleRatioC", &ratio_c)) return 0.0f;
+    const float source_scale = style.gradient_scale * style.scale_ratio_c;
+    const float target_scale = gradient * ratio_c;
+    if (!std::isfinite(source_scale) || !std::isfinite(target_scale) ||
+        source_scale <= 0.0001f || target_scale <= 0.0001f) return 0.0f;
+    return source_scale / target_scale;
 }
 
 void apply_material_visual_style(
@@ -5201,7 +5485,7 @@ void apply_material_visual_style(
         float face_dilate = limbus_text_layout::kChineseFaceDilate,
         bool preserve_source_outline = false,
         bool exact_source_style = false,
-        bool inherit_title_underlay = false) {
+        InfoTitleUnderlay title_underlay = InfoTitleUnderlay::Default) {
     if (material == nullptr) return;
     // Battle state materials are cloned from the source material and keep its
     // complete shader configuration. Only _MainTex is replaced with the
@@ -5304,14 +5588,23 @@ void apply_material_visual_style(
         write_material_keyword_property(material, "UNDERLAY_ON", underlay_enabled);
         write_material_keyword_property(material, "UNDERLAY_OFF", !underlay_enabled);
     } else {
-        const float offset_x = (style.has_underlay_offset_x &&
+        float offset_x = (style.has_underlay_offset_x &&
                 std::abs(style.underlay_offset_x) >= 0.08f) ?
                 limbus_text_layout::cjk_underlay_offset(style.underlay_offset_x) :
                 limbus_text_layout::kChineseTitleUnderlayOffsetX;
-        const float offset_y = (style.has_underlay_offset_y &&
+        float offset_y = (style.has_underlay_offset_y &&
                 std::abs(style.underlay_offset_y) >= 0.10f) ?
                 limbus_text_layout::cjk_underlay_offset(style.underlay_offset_y) :
                 limbus_text_layout::kChineseTitleUnderlayOffsetY;
+        if (title_underlay == InfoTitleUnderlay::Personality) {
+            const float ratio = personality_underlay_ratio(style, material);
+            if (ratio > 0.0f && std::isfinite(ratio)) {
+                if (style.has_underlay_offset_x && std::isfinite(style.underlay_offset_x))
+                    offset_x = limbus_text_layout::cjk_underlay_offset(style.underlay_offset_x * ratio);
+                if (style.has_underlay_offset_y && std::isfinite(style.underlay_offset_y))
+                    offset_y = limbus_text_layout::cjk_underlay_offset(style.underlay_offset_y * ratio);
+            }
+        }
         write_material_float_property(material, "_UnderlayOffsetX", offset_x);
         write_material_float_property(material, "_UnderlayOffsetY", offset_y);
         write_material_float_property(
@@ -5321,7 +5614,7 @@ void apply_material_visual_style(
                 0.0f, 0.0f, 0.0f, limbus_text_layout::kChineseUnderlayAlpha
         };
         write_material_color_property(material, "_UnderlayColor",
-                inherit_title_underlay ? style.underlay_color : black_underlay);
+                title_underlay != InfoTitleUnderlay::Default ? style.underlay_color : black_underlay);
         write_material_keyword_property(material, "UNDERLAY_ON", true);
         write_material_keyword_property(material, "UNDERLAY_OFF", false);
     }
@@ -6232,6 +6525,8 @@ struct InternalMaterialSyncGuard {
 };
 
 struct SpecialMaterialCloneEntry {
+    uint64_t revision = 0;
+    bool font_current = true;
     void *source = nullptr;
     uintptr_t source_weak = 0;
     void *font = nullptr;
@@ -6290,7 +6585,193 @@ struct LyricPresetRuntimeEntry {
 
 std::unordered_map<void *, uintptr_t> g_battle_lyric_tmps;
 std::unordered_map<void *, SpecialMaterialCloneEntry> g_special_material_clones;
-std::unordered_set<void *> g_chinese_special_materials;
+
+// Only accessed under g_special_material_lock. Versions survive same-key
+// replacement and full sweeps, even if the allocator reuses both addresses.
+uint64_t g_special_clone_revision = 0;
+struct SpecialCloneStats {
+    uint64_t accesses = 0, hits = 0, invalid = 0, stale = 0, failed = 0;
+    uint64_t replacements = 0, sweeps = 0, other_thread = 0;
+    int first_tid = 0;
+
+    void record(bool event = false) {
+        static thread_local const int tid = gettid();
+        if (!first_tid) first_tid = tid;
+        if (tid != first_tid && ++other_thread == 1) event = true;
+        ++accesses;
+        if (!event && accesses != 1 && accesses % 1024 != 0) return;
+        LT_LOGI("Special clone cache accesses=%llu hits=%llu invalid=%llu staleWrite=%llu"
+                " handleFailed=%llu replaced=%llu sweeps=%llu otherThread=%llu"
+                " firstTid=%d entries=%zu",
+                static_cast<unsigned long long>(accesses), static_cast<unsigned long long>(hits),
+                static_cast<unsigned long long>(invalid), static_cast<unsigned long long>(stale),
+                static_cast<unsigned long long>(failed), static_cast<unsigned long long>(replacements),
+                static_cast<unsigned long long>(sweeps), static_cast<unsigned long long>(other_thread),
+                first_tid, g_special_material_clones.size());
+    }
+};
+SpecialCloneStats g_special_clone_stats;
+
+// No borrowed GC handle may escape the lookup. This snapshot does not pin objects.
+struct SpecialCloneSnapshot {
+    uint64_t revision = 0;
+    void *clone = nullptr;
+    void *font = nullptr;
+    void *main_tex = nullptr;
+};
+
+SpecialCloneSnapshot read_special_clone(void *source) {
+    SpecialCloneSnapshot result;
+    pthread_mutex_lock(&g_special_material_lock);
+    auto it = g_special_material_clones.find(source);
+    auto &stats = g_special_clone_stats;
+    bool event = false;
+    if (it != g_special_material_clones.end()) {
+        const auto &entry = it->second;
+        if (resolve_live_object(entry.source_weak, entry.source) == source &&
+            resolve_live_object(entry.clone_weak, entry.clone)) {
+            result.revision = entry.revision;
+            result.clone = entry.clone;
+            result.font = entry.font_current ?
+                    resolve_live_object(entry.font_weak, entry.font) : nullptr;
+            result.main_tex = entry.main_tex;
+            event = ++stats.hits == 1;
+            if (entry.font_current && !result.font && ++stats.invalid == 1) event = true;
+        } else {
+            event = ++stats.invalid == 1;
+        }
+    }
+    stats.record(event);
+    pthread_mutex_unlock(&g_special_material_lock);
+    return result;
+}
+
+// Engine calls stay outside the lock. A nested or concurrent update can
+// supersede the snapshot even if it keeps the same clone and source.
+void commit_special_clone(void *source, const SpecialCloneSnapshot &snapshot,
+                          void *atlas, void *font) {
+    uintptr_t new_weak = font != snapshot.font ? create_weak_object_handle(font) : 0;
+    pthread_mutex_lock(&g_special_material_lock);
+    auto it = g_special_material_clones.find(source);
+    auto &stats = g_special_clone_stats;
+    bool event = false;
+    if (it == g_special_material_clones.end() ||
+        it->second.revision != snapshot.revision || it->second.clone != snapshot.clone ||
+        resolve_live_object(it->second.source_weak, it->second.source) != source ||
+        !resolve_live_object(it->second.clone_weak, it->second.clone)) {
+        event = ++stats.stale == 1;
+    } else {
+        auto &entry = it->second;
+        entry.revision = ++g_special_clone_revision;
+        const bool changed = font != snapshot.font;
+        if (!resolve_live_object(changed ? new_weak : entry.font_weak, font)) {
+            // Calibration already ran. Keep ownership of the old handle, but
+            // never reuse that font/atlas pair until a successful refresh.
+            entry.font_current = false;
+            entry.main_tex = nullptr;
+            event = ++stats.failed == 1;
+        } else {
+            if (changed) {
+                release_object_handle(entry.font_weak);
+                entry.font = font;
+                entry.font_weak = new_weak;
+                new_weak = 0;
+            }
+            entry.font_current = true;
+            entry.main_tex = atlas;
+        }
+    }
+    stats.record(event);
+    pthread_mutex_unlock(&g_special_material_lock);
+    release_object_handle(new_weak);
+}
+
+// Access only under g_special_material_lock. A clone can remain bound after
+// cache eviction. Dot instances need identity even without a [ZH] name.
+class SpecialMaterialRegistry {
+    struct Identity {
+        void *material;
+        uintptr_t weak;
+    };
+    std::list<Identity> pending;
+    std::unordered_map<void *, std::list<Identity>::iterator> index;
+    uint64_t checks = 0, hits = 0, registered = 0, stale = 0, swept = 0, weak_failed = 0;
+
+    void report() const {
+        LT_LOGI("Special material identity checks=%llu hits=%llu registered=%llu"
+                " stale=%llu swept=%llu weakFailed=%llu entries=%zu",
+                static_cast<unsigned long long>(checks), static_cast<unsigned long long>(hits),
+                static_cast<unsigned long long>(registered), static_cast<unsigned long long>(stale),
+                static_cast<unsigned long long>(swept), static_cast<unsigned long long>(weak_failed),
+                index.size());
+    }
+
+    void remove(std::list<Identity>::iterator item) {
+        index.erase(item->material);
+        release_object_handle(item->weak);
+        pending.erase(item);
+    }
+
+    bool matches(void *material) {
+        auto found = index.find(material);
+        if (found == index.end()) return false;
+        auto item = found->second;
+        if (resolve_live_object(item->weak, material)) return true;
+        remove(item);
+        if (++stale == 1) report();
+        return false;
+    }
+
+    void sweep(size_t budget) {
+        // List iterators survive both rotation and hash table rehashing.
+        const size_t count = std::min(budget, pending.size());
+        for (size_t i = 0; i < count; ++i) {
+            auto item = pending.begin();
+            if (resolve_live_object(item->weak, item->material)) {
+                pending.splice(pending.end(), pending, item);
+            } else {
+                remove(item);
+                if (++swept == 1) report();
+            }
+        }
+    }
+
+public:
+    bool contains(void *material) {
+        const bool hit = matches(material);
+        if (hit) ++hits;
+        if (++checks % 4096 == 0) {
+            sweep(8);
+            report();
+        } else if (hit && hits == 1) {
+            report();
+        }
+        return hit;
+    }
+
+    // Consume a fresh handle, never one owned by the clone or lyric caches.
+    void remember(void *material, uintptr_t weak) {
+        if (matches(material)) {
+            release_object_handle(weak);
+            return;
+        }
+        if (!resolve_live_object(weak, material)) {
+            release_object_handle(weak);
+            if (++weak_failed == 1 || weak_failed % 64 == 0) report();
+            return;
+        }
+        auto item = pending.insert(pending.end(), {material, weak});
+        index.emplace(material, item);
+        if (++registered % 16 == 0) sweep(32);
+        if (registered == 1 || registered % 64 == 0) report();
+    }
+};
+SpecialMaterialRegistry g_chinese_special_materials;
+
+uintptr_t new_special_material_identity(void *material) {
+    if (!g_gchandle_get_target || !g_gchandle_free) return 0;
+    return create_weak_object_handle(material);
+}
 LyricPresetRuntimeEntry g_lyric_preset_clones[4] = {};
 void *g_last_mat_ref_manager = nullptr;
 uintptr_t g_last_mat_ref_manager_weak = 0;
@@ -6493,12 +6974,12 @@ bool is_battle_lyric_tmp(void *tmp) {
 }
 
 bool is_chinese_special_material(void *material) {
-    if (material == nullptr || !is_unity_object_alive(material)) return false;
+    if (material == nullptr) return false;
     pthread_mutex_lock(&g_special_material_lock);
-    const bool hit = g_chinese_special_materials.find(material) !=
-            g_chinese_special_materials.end();
+    const bool hit = g_chinese_special_materials.contains(material);
     pthread_mutex_unlock(&g_special_material_lock);
     if (hit) return true;
+    if (!is_unity_object_alive(material)) return false;
 
     // 游戏 TextMeshProMaterialSetter.CloneFontMaterial 会基于我方 "[ZH]" 材质再
     // 拷贝出后缀为 " (Instance)" 的可变动态材质；必须排除这些二次副本，避免将
@@ -6628,6 +7109,29 @@ bool is_custom_colored_instance_material(void *material) {
     return max_rgb > 1.05f || chroma > 0.12f;
 }
 
+bool is_skill_voice_control(const std::string &name, const std::string &parent) {
+    return name == "SkillViewText" && parent == "[Image]Shadow";
+}
+
+// E.G.O voice lines can outlive their dynamic-dialog registration. In the
+// captured materials the halo is a broad colored UNDERLAY even with GLOW_OFF.
+// Never infer it from face tint, a previous line, or a Chinese material.
+bool has_skill_voice_halo(void *material) {
+    if (!is_unity_object_alive(material) || is_chinese_special_material(material)) {
+        return false;
+    }
+    if (has_effective_glow_on_material(material)) return true;
+    bool enabled = false;
+    float color[4] = {}, softness = 0.0f;
+    return read_material_keyword_property(material, "UNDERLAY_ON", &enabled) && enabled &&
+           read_material_has_property(material, "_UnderlayColor") &&
+           read_material_color_property(material, "_UnderlayColor", color) &&
+           color[3] > 0.01f && std::max(color[0], std::max(color[1], color[2])) > 0.05f &&
+           read_material_has_property(material, "_UnderlaySoftness") &&
+           read_material_float_property(material, "_UnderlaySoftness", &softness) &&
+           softness > 0.01f;
+}
+
 bool should_preserve_dynamic_dialog_material(
         void *instance, void *material,
         const TmpComponentState *state = nullptr) {
@@ -6635,10 +7139,15 @@ bool should_preserve_dynamic_dialog_material(
         !is_unity_object_alive(material) || is_battle_lyric_tmp(instance)) {
         return false;
     }
-    // 仅对经过 BattleEffectManager / TextMeshProMaterialSetter 登记过的动态对话框生效，绝不扩伤普通 UI。
-    if (!is_battle_dialog_tmp(instance)) return false;
+    // Only the exact voice control may qualify without registration.
+    const bool registered = is_battle_dialog_tmp(instance);
+    if (!registered && (!state || !state->skill_voice)) return false;
     const std::string component_name = read_unity_object_name(instance);
     const std::string parent_name = read_unity_parent_name(instance);
+    if (is_skill_voice_control(component_name, parent_name) && has_skill_voice_halo(material)) {
+        return true;
+    }
+    if (!registered) return false;
     const std::string winrate_text = state == nullptr ?
             std::string() : state->battle_winrate_text;
     if (is_battle_winrate_control(component_name, parent_name, winrate_text) ||
@@ -6912,7 +7421,7 @@ bool calibrate_chinese_material_atlas(
 }
 
 void *get_or_create_special_chinese_material(
-        void *source_material, void *chinese_font) {
+        void *source_material, void *chinese_font, bool refresh_voice = false) {
     if (source_material == nullptr || !is_unity_object_alive(source_material)) {
         return nullptr;
     }
@@ -6940,40 +7449,26 @@ void *get_or_create_special_chinese_material(
         void *synced_atlas = nullptr;
         calibrate_chinese_material_atlas(
                 source_material, source_material, chinese_font, true, &synced_atlas);
+        uintptr_t identity = new_special_material_identity(source_material);
         pthread_mutex_lock(&g_special_material_lock);
-        g_chinese_special_materials.insert(source_material);
+        g_chinese_special_materials.remember(source_material, identity);
         pthread_mutex_unlock(&g_special_material_lock);
         return source_material;
     }
 
-    SpecialMaterialCloneEntry cached;
-    bool hit = false;
-    pthread_mutex_lock(&g_special_material_lock);
-    auto it = g_special_material_clones.find(source_material);
-    if (it != g_special_material_clones.end()) {
-        cached = it->second;
-        hit = true;
-    }
-    pthread_mutex_unlock(&g_special_material_lock);
-
-    if (hit) {
-        void *live_source = resolve_live_object(cached.source_weak, cached.source);
-        void *live_clone = resolve_live_object(cached.clone_weak, cached.clone);
-        void *live_font = resolve_live_object(cached.font_weak, cached.font);
-        if (live_source == source_material && live_clone != nullptr &&
-            live_font == chinese_font) {
-            if (current_atlas != nullptr && cached.main_tex != current_atlas) {
-                InternalMaterialSyncGuard guard;
-                write_material_texture_property(live_clone, "_MainTex", current_atlas);
-                pthread_mutex_lock(&g_special_material_lock);
-                auto upd = g_special_material_clones.find(source_material);
-                if (upd != g_special_material_clones.end()) {
-                    upd->second.main_tex = current_atlas;
-                }
-                pthread_mutex_unlock(&g_special_material_lock);
-            }
-            return live_clone;
+    const auto cached = read_special_clone(source_material);
+    if (cached.clone && cached.font == chinese_font) {
+        // A voice setter may recolor the same source between two lines.
+        if (refresh_voice && !calibrate_chinese_material_atlas(
+                cached.clone, source_material, chinese_font, true)) {
+            return nullptr;
         }
+        if (current_atlas != nullptr && cached.main_tex != current_atlas) {
+            InternalMaterialSyncGuard guard;
+            write_material_texture_property(cached.clone, "_MainTex", current_atlas);
+            commit_special_clone(source_material, cached, current_atlas, chinese_font);
+        }
+        return cached.clone;
     }
 
     if (g_unity_object_instantiate_info == nullptr || g_runtime_invoke == nullptr) {
@@ -7012,6 +7507,7 @@ void *get_or_create_special_chinese_material(
     entry.clone_weak = create_weak_object_handle(clone);
     entry.clone_pin = g_gchandle_new != nullptr ? g_gchandle_new(clone, false) : 0;
     entry.main_tex = synced_atlas;
+    uintptr_t identity = new_special_material_identity(clone);
 
     pthread_mutex_lock(&g_special_material_lock);
     // A full sweep already releases the old entry on same-key replacement.
@@ -7021,15 +7517,28 @@ void *get_or_create_special_chinese_material(
         release_object_handle(item.clone_weak);
         release_object_handle(item.clone_pin);
     };
-    if (g_special_material_clones.size() >= 512) {
-        for (const auto &kv : g_special_material_clones) release_handles(kv.second);
-        g_special_material_clones.clear();
+    auto &stats = g_special_clone_stats;
+    bool event = false;
+    if (!entry.source_weak || !entry.clone_weak || !entry.font_weak || !entry.clone_pin) {
+        release_handles(entry);
+        event = ++stats.failed == 1;
     } else {
-        auto old = g_special_material_clones.find(source_material);
-        if (old != g_special_material_clones.end()) release_handles(old->second);
+        if (g_special_material_clones.size() >= 512) {
+            for (const auto &kv : g_special_material_clones) release_handles(kv.second);
+            g_special_material_clones.clear();
+            event = ++stats.sweeps == 1;
+        } else {
+            auto old = g_special_material_clones.find(source_material);
+            if (old != g_special_material_clones.end()) {
+                release_handles(old->second);
+                event = ++stats.replacements == 1;
+            }
+        }
+        entry.revision = ++g_special_clone_revision;
+        g_special_material_clones[source_material] = entry;
     }
-    g_special_material_clones[source_material] = entry;
-    g_chinese_special_materials.insert(clone);
+    stats.record(event);
+    g_chinese_special_materials.remember(clone, identity);
     pthread_mutex_unlock(&g_special_material_lock);
 
     LT_LOGI("Created special Chinese material clone=%p source=%p(\"%s\") font=%p",
@@ -7042,25 +7551,10 @@ bool sync_special_chinese_material_from_source(
     if (source_material == nullptr || !is_unity_object_alive(source_material)) {
         return false;
     }
-    SpecialMaterialCloneEntry cached;
-    bool hit = false;
-    pthread_mutex_lock(&g_special_material_lock);
-    auto it = g_special_material_clones.find(source_material);
-    if (it != g_special_material_clones.end()) {
-        cached = it->second;
-        hit = true;
-    }
-    pthread_mutex_unlock(&g_special_material_lock);
-    if (!hit) return false;
-
-    void *live_source = resolve_live_object(cached.source_weak, cached.source);
-    void *live_clone = resolve_live_object(cached.clone_weak, cached.clone);
-    void *live_font = resolve_live_object(cached.font_weak, cached.font);
-    if (live_source != source_material || live_clone == nullptr) {
-        return false;
-    }
+    const auto cached = read_special_clone(source_material);
+    if (!cached.clone) return false;
     void *target_font = (chinese_font != nullptr && is_unity_object_alive(chinese_font)) ?
-            chinese_font : live_font;
+            chinese_font : cached.font;
     if (target_font == nullptr || !is_unity_object_alive(target_font)) {
         if (!ensure_tmp_font()) return false;
         target_font = g_tmp_font_asset;
@@ -7070,24 +7564,10 @@ bool sync_special_chinese_material_from_source(
     }
     void *synced_atlas = nullptr;
     if (!calibrate_chinese_material_atlas(
-            live_clone, source_material, target_font, true, &synced_atlas)) {
+            cached.clone, source_material, target_font, true, &synced_atlas)) {
         return false;
     }
-    uintptr_t updated_font_weak = target_font != live_font ?
-            create_weak_object_handle(target_font) : 0;
-    pthread_mutex_lock(&g_special_material_lock);
-    auto upd = g_special_material_clones.find(source_material);
-    if (upd != g_special_material_clones.end() && upd->second.clone == live_clone) {
-        upd->second.main_tex = synced_atlas;
-        if (target_font != live_font) {
-            release_object_handle(upd->second.font_weak);
-            upd->second.font = target_font;
-            upd->second.font_weak = updated_font_weak;
-            updated_font_weak = 0;
-        }
-    }
-    pthread_mutex_unlock(&g_special_material_lock);
-    if (updated_font_weak != 0) release_object_handle(updated_font_weak);
+    commit_special_clone(source_material, cached, synced_atlas, target_font);
     return true;
 }
 
@@ -7316,13 +7796,14 @@ bool ensure_lyrics_style_presets_registered() {
             uintptr_t weak = create_weak_object_handle(live_clone);
             uintptr_t pin = g_gchandle_new != nullptr ?
                     g_gchandle_new(live_clone, false) : 0;
+            uintptr_t identity = new_special_material_identity(live_clone);
             pthread_mutex_lock(&g_special_material_lock);
             release_object_handle(g_lyric_preset_clones[i].clone_weak);
             release_object_handle(g_lyric_preset_clones[i].clone_pin);
             g_lyric_preset_clones[i].clone = live_clone;
             g_lyric_preset_clones[i].clone_weak = weak;
             g_lyric_preset_clones[i].clone_pin = pin;
-            g_chinese_special_materials.insert(live_clone);
+            g_chinese_special_materials.remember(live_clone, identity);
             pthread_mutex_unlock(&g_special_material_lock);
         }
 
@@ -7424,30 +7905,27 @@ void preload_lyric_cjk_glyphs_cached(void *font, const std::string &plain_text) 
 
 void *find_special_clone_for_source(void *source_material) {
     if (source_material == nullptr) return nullptr;
-    SpecialMaterialCloneEntry entry;
-    bool found = false;
+    // Validate both ends before releasing the lock. A replacement may recycle the handles.
+    void *result = nullptr;
     pthread_mutex_lock(&g_special_material_lock);
     auto it = g_special_material_clones.find(source_material);
     if (it != g_special_material_clones.end()) {
-        entry = it->second;
-        found = true;
+        const auto &entry = it->second;
+        if (resolve_live_object(entry.source_weak, entry.source) == source_material) {
+            result = resolve_live_object(entry.clone_weak, entry.clone);
+        }
+        if (!result) {
+            release_object_handle(entry.source_weak);
+            release_object_handle(entry.font_weak);
+            release_object_handle(entry.clone_weak);
+            release_object_handle(entry.clone_pin);
+            g_special_material_clones.erase(it);
+        }
+        auto &stats = g_special_clone_stats;
+        stats.record(!result && ++stats.invalid == 1);
     }
     pthread_mutex_unlock(&g_special_material_lock);
-    if (!found) return nullptr;
-    void *live_clone = resolve_live_object(entry.clone_weak, entry.clone);
-    if (live_clone != nullptr) return live_clone;
-    pthread_mutex_lock(&g_special_material_lock);
-    auto erase_it = g_special_material_clones.find(source_material);
-    if (erase_it != g_special_material_clones.end() &&
-        erase_it->second.clone == entry.clone) {
-        release_object_handle(erase_it->second.source_weak);
-        release_object_handle(erase_it->second.font_weak);
-        release_object_handle(erase_it->second.clone_weak);
-        release_object_handle(erase_it->second.clone_pin);
-        g_special_material_clones.erase(erase_it);
-    }
-    pthread_mutex_unlock(&g_special_material_lock);
-    return nullptr;
+    return result;
 }
 
 std::string strip_outer_style_tag(
@@ -7898,21 +8376,25 @@ bool revalidate_tmp_special_effect_state(
 std::vector<void *> collect_source_material_owners(void *material) {
     std::vector<void *> result;
     if (material == nullptr) return result;
-    std::vector<uintptr_t> owners;
     pthread_mutex_lock(&g_font_state_lock);
     auto registered = g_source_material_owners.find(material);
     if (registered != g_source_material_owners.end()) {
-        owners = registered->second;
-    }
-    pthread_mutex_unlock(&g_font_state_lock);
-    if (g_gchandle_get_target == nullptr) return result;
-    for (uintptr_t handle : owners) {
-        void *instance = g_gchandle_get_target(handle);
-        if (instance == nullptr || !is_unity_object_alive(instance)) continue;
-        if (std::find(result.begin(), result.end(), instance) == result.end()) {
-            result.push_back(instance);
+        for (const auto &owner : registered->second) {
+            auto saved = g_original_tmp_states.find(owner.instance);
+            if (saved == g_original_tmp_states.end()) continue;
+            const auto &state = saved->second;
+            if (state.owner_generation != owner.generation ||
+                !resolve_live_object(state.instance_weak_handle, owner.instance)) continue;
+            // An instance preset and its shared preset may both drive a control.
+            if ((state.source_material == material &&
+                 resolve_live_object(state.source_material_weak_handle, material)) ||
+                (state.shared_material == material &&
+                 resolve_live_object(state.shared_material_weak_handle, material))) {
+                result.push_back(owner.instance);
+            }
         }
     }
+    pthread_mutex_unlock(&g_font_state_lock);
     return result;
 }
 
@@ -7961,13 +8443,14 @@ void sync_translated_tmp_materials(void *instance, bool force = false) {
     if (mirror_reward_sync) {
         return;
     }
-    const bool inherit_title_underlay = should_inherit_info_title_underlay(
+    const auto title_underlay = info_title_underlay(
             component_name, parent_name, live_source_mat, state.source_material_style);
-    const bool is_battle_control_sync = top_status || bottom_status || inherit_title_underlay ||
+    const bool is_battle_control_sync = top_status || bottom_status ||
+            title_underlay != InfoTitleUnderlay::Default ||
             is_battle_skill_banner_control(component_name, parent_name) ||
             is_battle_winrate_control(component_name, parent_name) ||
             state.preserve_source_outline || state.use_regular_title_font ||
-            preserve_source_color;
+            state.identity_detail_title || preserve_source_color;
     void *materials = read_tmp_material_collection(instance);
     if (materials != nullptr) {
         ManagedObjectPin materials_pin(materials);
@@ -7982,18 +8465,22 @@ void sync_translated_tmp_materials(void *instance, bool force = false) {
         int32_t styled = 0;
         void *active_asset = g_tmp_get_font == nullptr ? nullptr :
                 g_tmp_get_font(instance, g_tmp_get_font_info);
+        void *title_base = title_underlay == InfoTitleUnderlay::Personality && active_asset ?
+                invoke_object_getter(g_tmp_font_get_material_info, active_asset) : nullptr;
         const float face_dilate = limbus_text_layout::translated_face_dilate(
                 active_asset != nullptr && active_asset == g_tmp_regular_font_asset,
                 state.loading_hint.active);
         for (int32_t index = 0; index < count; ++index) {
             void *material = read_collection_item(materials, index);
             if (material == nullptr) continue;
+            if (title_underlay == InfoTitleUnderlay::Personality &&
+                (material == title_base || material == live_source_mat)) continue;
             ManagedObjectPin material_pin(material);
             if (!material_pin.alive()) continue;
             if (is_battle_control_sync) {
                 apply_material_visual_style(
                         material, state.source_material_style, face_dilate,
-                        state.preserve_source_outline, bottom_status, inherit_title_underlay);
+                        state.preserve_source_outline, bottom_status, title_underlay);
             } else {
                 apply_chinese_material_underlay(material, false);
             }
@@ -8023,7 +8510,8 @@ bool mirror_source_material_color(
         bool updated = false;
         pthread_mutex_lock(&g_font_state_lock);
         auto saved = g_original_tmp_states.find(instance);
-        if (saved != g_original_tmp_states.end()) {
+        if (saved != g_original_tmp_states.end() &&
+            (!saved->second.skill_voice || saved->second.source_material == material)) {
             if (property != "_GlowColor") {
                 float *target = property == "_FaceColor" ?
                         saved->second.source_material_style.face_color :
@@ -8088,7 +8576,8 @@ bool mirror_source_material_float(
         bool updated = false;
         pthread_mutex_lock(&g_font_state_lock);
         auto saved = g_original_tmp_states.find(instance);
-        if (saved != g_original_tmp_states.end()) {
+        if (saved != g_original_tmp_states.end() &&
+            (!saved->second.skill_voice || saved->second.source_material == material)) {
             MaterialVisualStyle &style = saved->second.source_material_style;
             if (property == "_FaceDilate") {
                 style.face_dilate = value;
@@ -8327,9 +8816,265 @@ void owner(void *tmp, void *mat, bool mismatch, bool bottom) {
 }
 } // namespace winrate_diagnostics
 
+// Temporary passive probe. It observes the existing paths, never asks TMP
+// for fontMaterial(s) or materialForRendering (these can create instances).
+namespace ego_probe {
+struct Effect {
+    int glow = -1, under = -1;
+    float face[4] = {}, halo[4] = {}, shadow[4] = {};
+    float power = -1, softness = -1, dilate = -1;
+    bool colored = false, black = false, luminous = false;
+};
+
+Effect inspect(void *mat, std::string &description) {
+    Effect e;
+    ManagedObjectPin pin(mat);
+    if (!pin.alive()) return e;
+    auto color = [&](const char *name, float *out) {
+        return read_material_has_property(mat, name) &&
+               read_material_color_property(mat, name, out);
+    };
+    auto scalar = [&](const char *name, float *out) {
+        if (read_material_has_property(mat, name)) read_material_float_property(mat, name, out);
+    };
+    bool on = false;
+    if (read_material_keyword_property(mat, "GLOW_ON", &on)) e.glow = on;
+    if (read_material_keyword_property(mat, "UNDERLAY_ON", &on)) e.under = on;
+    const bool f = color("_FaceColor", e.face);
+    const bool g = color("_GlowColor", e.halo);
+    const bool u = color("_UnderlayColor", e.shadow);
+    scalar("_GlowPower", &e.power);
+    scalar("_UnderlaySoftness", &e.softness);
+    scalar("_UnderlayDilate", &e.dilate);
+    const auto peak = [](float *c) { return std::max(c[0], std::max(c[1], c[2])); };
+    const float min_face = std::min(e.face[0], std::min(e.face[1], e.face[2]));
+    e.colored = f && e.face[3] > .01f &&
+            (peak(e.face) > 1.05f || peak(e.face) - min_face > .12f);
+    const bool under = u && e.under == 1 && e.shadow[3] > .01f;
+    e.black = under && peak(e.shadow) < .05f;
+    e.luminous = (under && peak(e.shadow) > .15f) ||
+            (e.glow == 1 && g && e.halo[3] > .01f && peak(e.halo) > .05f);
+    char buf[320];
+    snprintf(buf, sizeof(buf),
+             " F%d(%.3f,%.3f,%.3f,%.3f) G%d/%d(%.3f,%.3f,%.3f,%.3f)p%.3f"
+             " U%d/%d(%.3f,%.3f,%.3f,%.3f)s%.3fd%.3f",
+             f, e.face[0], e.face[1], e.face[2], e.face[3],
+             e.glow, g, e.halo[0], e.halo[1], e.halo[2], e.halo[3], e.power,
+             e.under, u, e.shadow[0], e.shadow[1], e.shadow[2], e.shadow[3],
+             e.softness, e.dilate);
+    description += buf;
+    return e;
+}
+
+// Graphic already keeps the renderer in a field. GetMaterial(0) only reads
+// the last submitted canvas slot. During SetText this can still be the old line.
+void *canvas_slot(void *tmp) {
+    static const char *const names[] = {"m_CanvasRenderer"};
+    void *renderer = read_named_object_field(tmp, names, 1);
+    ManagedObjectPin pin(renderer);
+    if (!pin.alive() || !g_runtime_invoke) return nullptr;
+    int32_t count = 0;
+    if (!invoke_int_getter(find_inherited_runtime_method(renderer, "get_materialCount", 0),
+                           renderer, &count) || count <= 0) return nullptr;
+    const void *get = find_inherited_runtime_method(renderer, "GetMaterial", 1);
+    if (!get) return nullptr;
+    int32_t index = 0;
+    void *args[] = {&index};
+    void *exception = nullptr;
+    void *mat = g_runtime_invoke(get, renderer, args, &exception);
+    return exception ? nullptr : mat;
+}
+
+struct Track {
+    void *tmp = nullptr; // identity only, never used to fetch a managed object
+    uint32_t line = 0;
+    int64_t until = 0, due = 0, last = 0, started = 0;
+    int probes = 0;
+    bool was_special = false, was_luminous = false;
+    const char *route = "-";
+};
+static thread_local Track tracks[4];
+static thread_local bool busy = false;
+static thread_local int64_t next_poll = 0;
+
+Track *lookup(void *tmp) {
+    if (!tmp || busy) return nullptr;
+    for (auto &t : tracks) {
+        if (t.tmp == tmp && t.until > monotonic_time_ns()) return &t;
+    }
+    return nullptr;
+}
+
+// Flags describe candidates, not proof of a visible failure. A game-authored
+// change can also legitimately disable an effect.
+constexpr unsigned flags(bool previous_special, bool special, bool ordinary,
+                         bool luminous, bool black, bool glow_lost, bool mismatch) {
+    return (previous_special && !special ? 1u : 0u) |
+           (ordinary ? 2u : 0u) | (luminous && black ? 4u : 0u) |
+           (glow_lost ? 8u : 0u) | (mismatch ? 16u : 0u);
+}
+
+void sample(Track &t, void *tmp, const char *event, bool settled = false,
+            bool delayed = false, void *request = nullptr) {
+    if (busy || !tmp) return;
+    const int64_t now = monotonic_time_ns();
+    static thread_local int64_t window = 0;
+    static thread_local unsigned samples = 0;
+    if (now - window >= 1000000000LL) { window = now; samples = 0; }
+    if (samples >= 20 || (!settled && now - t.last < 20000000LL &&
+                          strcmp(event, "restored") != 0)) return;
+    ++samples;
+    t.last = now;
+    busy = true;
+    void *src = nullptr, *clone = nullptr;
+    bool state = false, special = false, registered = false, cached = false;
+    // Do not use the normal lookups here: those helpers can evict stale entries.
+    pthread_mutex_lock(&g_font_state_lock);
+    auto it = g_original_tmp_states.find(tmp);
+    if (it != g_original_tmp_states.end() &&
+        resolve_live_object(it->second.instance_weak_handle, tmp)) {
+        const auto &s = it->second;
+        state = true;
+        special = s.preserve_special_effect;
+        src = resolve_live_object(s.source_material_weak_handle, s.source_material);
+        clone = resolve_live_object(s.translated_material_weak_handle, s.translated_material);
+    }
+    pthread_mutex_unlock(&g_font_state_lock);
+    ManagedObjectPin src_pin(src), clone_pin(clone);
+    pthread_mutex_lock(&g_special_material_lock);
+    auto dialog = g_battle_effect_dialog_tmps.find(tmp);
+    registered = dialog != g_battle_effect_dialog_tmps.end() &&
+            resolve_live_object(dialog->second, tmp) != nullptr;
+    auto pair = g_special_material_clones.find(src);
+    cached = clone && pair != g_special_material_clones.end() && pair->second.clone == clone;
+    pthread_mutex_unlock(&g_special_material_lock);
+    void *shared = invoke_object_getter(g_tmp_get_shared_material_info, tmp);
+    ManagedObjectPin shared_pin(shared);
+    void *local = read_tmp_font_material_field(tmp);
+    ManagedObjectPin local_pin(local);
+    void *canvas = canvas_slot(tmp);
+    ManagedObjectPin canvas_pin(canvas);
+    void *materials[] = {src, clone, shared, local, canvas};
+    const char *roles[] = {"src", "clone", "shared", "local", "canvas"};
+    Effect effects[5];
+    std::string detail;
+    for (int i = 0; i < 5; ++i) {
+        char tag[48];
+        snprintf(tag, sizeof(tag), " %s=%p", roles[i], materials[i]);
+        detail += tag;
+        if (!materials[i]) continue;
+        int j = 0;
+        while (j < i && materials[j] != materials[i]) ++j;
+        effects[i] = j == i ? inspect(materials[i], detail) : effects[j];
+    }
+    const auto &source = effects[0];
+    const auto &bound = effects[delayed && canvas ? 4 : shared ? 2 : 3];
+    const bool ordinary = strcmp(t.route, "ordinary") == 0 || strcmp(t.route, "base") == 0;
+    const unsigned alert = !settled || !t.line ? 0 : flags(
+            t.was_special, special, ordinary && !special,
+            source.luminous || t.was_luminous, bound.black,
+            source.glow == 1 && bound.glow == 0,
+            (special && clone && shared && clone != shared) ||
+            (source.colored && bound.black && !special) ||
+            (delayed && canvas && effects[2].luminous && bound.black));
+    if (settled && t.line) {
+        t.was_special = special;
+        t.was_luminous = bound.luminous || source.luminous;
+    }
+    float vertex[4] = {};
+    bool v = invoke_color_getter(g_tmp_get_text_color_info, tmp, vertex);
+    timespec wall = {};
+    clock_gettime(CLOCK_REALTIME, &wall);
+    char head[416];
+    snprintf(head, sizeof(head),
+             "%lld.%03ld pid=%d [Ego337] %s tmp=%p line=%08x dt=%lld state=%d reg=%d"
+             " special=%d route=%s cached=%d request=%p alert=%u V%d(%.2f,%.2f,%.2f,%.2f)",
+             static_cast<long long>(wall.tv_sec), wall.tv_nsec / 1000000L, getpid(),
+             event, tmp, t.line, static_cast<long long>((now - t.started) / 1000000LL),
+             state, registered, special, t.route, cached, request, alert,
+             v, vertex[0], vertex[1], vertex[2], vertex[3]);
+    if (alert || delayed || (settled && t.line)) LT_LOGI("%s%s", head, detail.c_str());
+    limbus_trace::persist(limbus_trace::ego, std::string(head) + detail + "\n");
+    busy = false;
+}
+
+void begin(void *tmp, const std::string &text) {
+    if (busy) return;
+    const int64_t now = monotonic_time_ns();
+    Track *t = lookup(tmp);
+    if (!t) {
+        t = &tracks[0];
+        for (auto &item : tracks) if (item.until < t->until) t = &item;
+        *t = Track{};
+        t->tmp = tmp;
+    } else if (t->line && now - t->started > 80000000LL) {
+        sample(*t, tmp, "before-change", true, true);
+    }
+    // Correlate lines without writing dialogue or a free-form string to disk.
+    uint32_t key = 2166136261u;
+    for (unsigned char ch : text) key = (key ^ ch) * 16777619u;
+    t->line = text.empty() ? 0 : (key ? key : 1);
+    t->started = now;
+    t->until = now + 20000000000LL;
+    t->last = 0;
+    t->due = 0;
+    t->route = "-";
+    sample(*t, tmp, t->line ? "input" : "clear");
+}
+
+void route(void *tmp, const char *path) {
+    if (auto *t = lookup(tmp)) {
+        if (strcmp(t->route, path) != 0) t->last = 0;
+        t->route = path;
+        sample(*t, tmp, path);
+    }
+}
+
+void binding(void *tmp, const char *event, void *request = nullptr) {
+    if (auto *t = lookup(tmp)) sample(*t, tmp, event, false, false, request);
+}
+
+void submitted(void *tmp) {
+    auto *t = lookup(tmp);
+    if (!t) return;
+    sample(*t, tmp, "submitted", true);
+    if (!t->line) return;
+    t->probes = 0;
+    t->due = monotonic_time_ns() + 100000000LL;
+    if (!next_poll || next_poll > t->due) next_poll = t->due;
+}
+
+// Piggyback on subsequent TMP callbacks on the same thread. No timers call
+// Unity and no extra frame or mesh update is requested.
+void poll() {
+    if (busy || !next_poll) return;
+    const auto now = monotonic_time_ns();
+    if (now < next_poll) return;
+    next_poll = 0;
+    for (auto &t : tracks) {
+        if (!t.due || now >= t.until) continue;
+        if (now >= t.due) {
+            t.due = 0;
+            pthread_mutex_lock(&g_font_state_lock);
+            auto it = g_original_tmp_states.find(t.tmp);
+            void *live = it == g_original_tmp_states.end() ? nullptr :
+                    resolve_live_object(it->second.instance_weak_handle, t.tmp);
+            pthread_mutex_unlock(&g_font_state_lock);
+            ManagedObjectPin pin(live);
+            if (!pin.alive() || read_unity_object_name(live) != "SkillViewText" ||
+                read_unity_parent_name(live) != "[Image]Shadow") continue;
+            sample(t, live, "later", true, true);
+            if (++t.probes < 4) t.due = now + (t.probes == 1 ? 400000000LL : 1500000000LL);
+        }
+        if (t.due && (!next_poll || t.due < next_poll)) next_poll = t.due;
+    }
+}
+} // namespace ego_probe
+
 TmpComponentState capture_tmp_component_state(
-        void *instance, void *font, size_t source_visible_codepoints) {
+        void *instance, void *font, size_t source_visible_codepoints, bool skill_voice = false) {
     TmpComponentState candidate;
+    candidate.skill_voice = skill_voice;
     candidate.instance_weak_handle = create_weak_object_handle(instance);
     candidate.font = font;
     candidate.font_weak_handle = create_weak_object_handle(font);
@@ -8348,7 +9093,7 @@ TmpComponentState capture_tmp_component_state(
     // 留上句旧实例，因此仅对非动态对话框允许特殊 m_fontMaterial 覆盖 sharedMaterial。
     if (candidate.source_material != nullptr && raw_font_mat != nullptr &&
         raw_font_mat != candidate.source_material &&
-        !is_battle_dialog_tmp(instance) &&
+        !skill_voice && !is_battle_dialog_tmp(instance) &&
         !is_special_effect_tmp_material(candidate.source_material) &&
         is_special_effect_tmp_material(raw_font_mat)) {
         candidate.source_material = raw_font_mat;
@@ -8358,15 +9103,8 @@ TmpComponentState capture_tmp_component_state(
     candidate.preserve_special_effect =
             is_special_effect_tmp_material(candidate.source_material) ||
             should_preserve_dynamic_dialog_material(
-                    instance, candidate.source_material);
+                    instance, candidate.source_material, &candidate);
     candidate.source_material_style = read_material_visual_style(candidate.source_material);
-    register_source_material_owner(
-            candidate.source_material, candidate.instance_weak_handle);
-    if (candidate.shared_material != nullptr &&
-        candidate.shared_material != candidate.source_material) {
-        register_source_material_owner(
-                candidate.shared_material, candidate.instance_weak_handle);
-    }
     candidate.source_visible_codepoints = source_visible_codepoints;
     candidate.has_line_spacing = invoke_float_getter(
             g_tmp_get_line_spacing_info, instance, &candidate.line_spacing);
@@ -8401,6 +9139,7 @@ TmpComponentState capture_tmp_component_state(
     prune_dead_tmp_component_states_locked();
     auto existing = g_original_tmp_states.find(instance);
     if (existing != g_original_tmp_states.end()) {
+        unregister_source_material_owner_locked(existing->second);
         release_object_handle(existing->second.instance_weak_handle);
         release_object_handle(existing->second.font_weak_handle);
         release_object_handle(existing->second.shared_material_weak_handle);
@@ -8409,8 +9148,13 @@ TmpComponentState capture_tmp_component_state(
         release_object_handle(existing->second.translated_material_font_weak_handle);
         g_original_tmp_states.erase(existing);
     }
+    candidate.owner_generation = ++g_next_owner_generation;
     auto inserted = g_original_tmp_states.emplace(instance, candidate);
     TmpComponentState state = inserted.first->second;
+    register_source_material_owner_locked(state.source_material, instance, state);
+    if (state.shared_material != state.source_material) {
+        register_source_material_owner_locked(state.shared_material, instance, state);
+    }
     pthread_mutex_unlock(&g_font_state_lock);
     return state;
 }
@@ -8581,12 +9325,19 @@ bool is_battle_skill_banner_control(const std::string &component_name,
            (parent_name == "SkillNameText" || parent_name == "Name");
 }
 
+// A detail label keeps the panel's Bold font and layout. Do not classify
+// it as a floating banner, which would enable Regular and title wrapping.
+bool is_skill_detail_title_control(const std::string &component_name,
+                                   const std::string &parent_name) {
+    return component_name == "[Tmpro]SkillName" && parent_name == "[Script]SkillNameRect";
+}
+
 // 同形技能名不产生翻译记录。仅在本次标题排版时选用中文字体，
 // 避免将短词登记为全局译文或因日文字体恰好有字形而丢失托底。
 bool needs_identity_skill_title_style(
         const std::string &source, const std::string &display_text,
-        bool battle_banner, bool winrate, bool special, bool has_kana) {
-    if (!battle_banner || winrate || special || has_kana ||
+        bool skill_title_control, bool winrate, bool special, bool has_kana) {
+    if (!skill_title_control || winrate || special || has_kana ||
         source.empty() || source != display_text) return false;
     const std::string visible = strip_tmp_tags_for_glyph_preload(display_text);
     size_t offset = 0;
@@ -8670,6 +9421,7 @@ bool is_general_ui_cjk_font(const std::string &raw_font_name) {
 
 bool uses_bold_source_font(const TmpComponentState &state, const std::string &component_name,
                            const std::string &parent_name) {
+    if (state.identity_detail_title) return true;
     // Battle win-rate/operation badges are short and need the same medium-bold
     // visual weight as the Japanese source. The synthetic FontStyles.Bold flag
     // is still stripped; using the actual Bold face without that second
@@ -8727,6 +9479,7 @@ bool find_tmp_component_state(void *instance, TmpComponentState *state) {
     bool found = saved != g_original_tmp_states.end() &&
             resolve_live_object(saved->second.instance_weak_handle, instance) != nullptr;
     if (saved != g_original_tmp_states.end() && !found) {
+        unregister_source_material_owner_locked(saved->second);
         release_object_handle(saved->second.instance_weak_handle);
         release_object_handle(saved->second.font_weak_handle);
         release_object_handle(saved->second.shared_material_weak_handle);
@@ -8874,7 +9627,7 @@ void *ensure_translated_tmp_material(void *instance) {
 
     void *live_source_mat = resolve_live_object(
             state.source_material_weak_handle, state.source_material);
-    const bool inherit_title_underlay = should_inherit_info_title_underlay(
+    const auto title_underlay = info_title_underlay(
             component_name, parent_name, live_source_mat, state.source_material_style);
     if (live_source_mat == nullptr) {
         live_source_mat = resolve_live_object(
@@ -8893,12 +9646,13 @@ void *ensure_translated_tmp_material(void *instance) {
             }
             pthread_mutex_unlock(&g_font_state_lock);
         }
-        if (is_battle_dialog_tmp(instance) &&
+        const bool voice = is_skill_voice_control(component_name, parent_name);
+        if (!voice && is_battle_dialog_tmp(instance) &&
             find_special_clone_for_source(live_source_mat) != nullptr) {
             sync_special_chinese_material_from_source(live_source_mat, active_asset);
         }
         void *special_mat = get_or_create_special_chinese_material(
-                live_source_mat, active_asset);
+                live_source_mat, active_asset, voice);
         if (special_mat != nullptr) {
             store_translated_tmp_material(instance, special_mat, active_asset);
             if (g_original_tmp_set_shared_material != nullptr &&
@@ -8908,19 +9662,22 @@ void *ensure_translated_tmp_material(void *instance) {
             }
             set_tmp_component_font_material(instance, special_mat);
             winrate_diagnostics::bound(instance, special_mat, "special-bound");
+            ego_probe::route(instance, "special");
             return special_mat;
         }
     }
 
     const bool mirror_reward = is_mirror_dungeon_reward_control(component_name, parent_name);
-    const bool is_battle_control = top_status || bottom_status || inherit_title_underlay ||
+    const bool is_battle_control = top_status || bottom_status ||
+            title_underlay != InfoTitleUnderlay::Default ||
             is_battle_skill_banner_control(component_name, parent_name) ||
             is_battle_winrate_control(component_name, parent_name) ||
             state.preserve_source_outline || state.use_regular_title_font ||
-            preserve_source_color;
+            state.identity_detail_title || preserve_source_color;
     if (mirror_reward || !is_battle_control) {
         void *base_mat = invoke_object_getter(g_tmp_font_get_material_info, active_asset);
         clear_translated_tmp_material_binding(instance, base_mat);
+        ego_probe::route(instance, "base");
         return base_mat;
     }
     const float face_dilate = limbus_text_layout::translated_face_dilate(
@@ -8935,13 +9692,14 @@ void *ensure_translated_tmp_material(void *instance) {
         if (material_pin.alive()) {
             apply_material_visual_style(
                     saved_material, state.source_material_style, face_dilate,
-                    state.preserve_source_outline, bottom_status, inherit_title_underlay);
+                    state.preserve_source_outline, bottom_status, title_underlay);
             // ForceMeshUpdate/SetMaterialDirty may rebind the component back to
             // the font asset's shared material after the clone was first stored.
             // Re-assigning the cached clone is required; styling an unbound
             // material has no visible effect and explains why later offset
             // increases appeared to do nothing.
             set_tmp_component_font_material(instance, saved_material);
+            ego_probe::route(instance, "ordinary");
             if (bottom_status) winrate_diagnostics::trace(winrate_diagnostics::Kind::Status, "reuse", instance);
             bool underlay_keyword = false;
             bool has_underlay_keyword = read_material_keyword_property(
@@ -8994,10 +9752,11 @@ void *ensure_translated_tmp_material(void *instance) {
     }
     apply_material_visual_style(
             material, state.source_material_style, face_dilate,
-            state.preserve_source_outline, bottom_status, inherit_title_underlay);
+            state.preserve_source_outline, bottom_status, title_underlay);
     store_translated_tmp_material(instance, material, active_asset);
     set_tmp_component_font_material(instance, material);
     if (bottom_status) winrate_diagnostics::trace(winrate_diagnostics::Kind::Binding, "new", instance);
+    ego_probe::route(instance, "ordinary");
     uint64_t clones = g_tmp_material_clones.fetch_add(
             1, std::memory_order_relaxed) + 1;
     if (clones <= 20 || clones % 500 == 0) {
@@ -9061,15 +9820,18 @@ void sync_material_owners_after_mutation(
         const std::string parent_name = read_unity_parent_name(instance);
         const bool winrate = is_battle_winrate_control(
                 component_name, parent_name, state.battle_winrate_text);
-        const bool dynamic_dialog_effect =
+        const bool voice = is_skill_voice_control(component_name, parent_name);
+        void *live_source_mat = resolve_live_object(
+                state.source_material_weak_handle, state.source_material);
+        // An earlier source can still list this TMP as an owner after a swap.
+        if (voice && live_source_mat != material) continue;
+        const bool dynamic_dialog_effect = (voice && has_skill_voice_halo(material)) || (
                 is_battle_dialog_tmp(instance) && !winrate &&
                 !is_battle_skill_banner_control(component_name, parent_name) &&
                 !is_mirror_dungeon_reward_control(component_name, parent_name) &&
                 !is_top_battle_state_control(component_name, parent_name) &&
                 !is_bottom_battle_status_control(component_name, parent_name) &&
-                (glow_now || custom_color_now);
-        void *live_source_mat = resolve_live_object(
-                state.source_material_weak_handle, state.source_material);
+                (glow_now || custom_color_now));
         void *active_shared_mat = invoke_object_getter(
                 g_tmp_get_shared_material_info, instance);
 
@@ -9093,13 +9855,17 @@ void sync_material_owners_after_mutation(
                         create_weak_object_handle(material) : 0;
                 pthread_mutex_lock(&g_font_state_lock);
                 auto saved = g_original_tmp_states.find(instance);
-                if (saved != g_original_tmp_states.end()) {
+                if (saved != g_original_tmp_states.end() &&
+                    saved->second.owner_generation == state.owner_generation) {
                     saved->second.preserve_special_effect = true;
                     if (new_source_weak != 0) {
+                        void *old_source = saved->second.source_material;
                         release_object_handle(saved->second.source_material_weak_handle);
                         saved->second.source_material = material;
                         saved->second.source_material_weak_handle = new_source_weak;
                         new_source_weak = 0;
+                        update_material_owner_locked(material, instance, saved->second,
+                                old_source, saved->second.shared_material);
                     }
                 }
                 pthread_mutex_unlock(&g_font_state_lock);
@@ -9161,42 +9927,43 @@ void *translated_tmp_material(void *instance, void *requested_material) {
         void *ensured = ensure_translated_tmp_material(instance);
         return ensured != nullptr ? ensured : requested_material;
     }
+    TmpComponentState state;
+    const bool has_state = instance && requested_material &&
+            find_tmp_component_state(instance, &state);
     if (instance != nullptr && requested_material != nullptr &&
         (is_special_effect_tmp_material(requested_material) ||
-         should_preserve_dynamic_dialog_material(instance, requested_material))) {
+         should_preserve_dynamic_dialog_material(instance, requested_material,
+                 has_state && state.skill_voice ? &state : nullptr))) {
         void *active_asset = g_tmp_get_font == nullptr ? nullptr :
                 g_tmp_get_font(instance, g_tmp_get_font_info);
-        TmpComponentState state;
-        const bool has_state = find_tmp_component_state(instance, &state);
         const bool using_chinese_font =
                 active_asset != nullptr &&
                 (active_asset == g_tmp_font_asset ||
                  active_asset == g_tmp_regular_font_asset);
         if (has_state) {
             uintptr_t requested_weak = create_weak_object_handle(requested_material);
-            uintptr_t owner_handle = state.instance_weak_handle;
             pthread_mutex_lock(&g_font_state_lock);
             auto saved = g_original_tmp_states.find(instance);
-            if (saved != g_original_tmp_states.end()) {
+            if (saved != g_original_tmp_states.end() &&
+                saved->second.owner_generation == state.owner_generation) {
                 saved->second.preserve_special_effect = true;
-                owner_handle = saved->second.instance_weak_handle;
+                void *old_source = saved->second.source_material;
                 if (requested_weak != 0) {
                     release_object_handle(saved->second.source_material_weak_handle);
                     saved->second.source_material = requested_material;
                     saved->second.source_material_weak_handle = requested_weak;
                     requested_weak = 0;
                 }
+                update_material_owner_locked(requested_material, instance, saved->second,
+                        old_source, saved->second.shared_material);
             }
             pthread_mutex_unlock(&g_font_state_lock);
             if (requested_weak != 0) release_object_handle(requested_weak);
-            if (owner_handle != 0) {
-                register_source_material_owner(requested_material, owner_handle);
-            }
         }
         if (using_chinese_font || has_state) {
             void *target_font = using_chinese_font ? active_asset : g_tmp_font_asset;
             void *special = get_or_create_special_chinese_material(
-                    requested_material, target_font);
+                    requested_material, target_font, has_state && state.skill_voice);
             if (special != nullptr) {
                 if (has_state) {
                     store_translated_tmp_material(instance, special, target_font);
@@ -9209,8 +9976,7 @@ void *translated_tmp_material(void *instance, void *requested_material) {
     // 游戏会在页签选择、胜率状态切换和角色刷新时重新写入原日文字体预设材质。
     // 若传入的是新的日文源材质预设，先同步其颜色与描边参数，再绑定中文克隆材质。
     if (instance != nullptr && requested_material != nullptr) {
-        TmpComponentState state;
-        if (find_tmp_component_state(instance, &state)) {
+        if (has_state) {
             void *saved_translated = resolve_live_object(
                     state.translated_material_weak_handle, state.translated_material);
             void *bold_base = g_tmp_font_asset == nullptr ? nullptr :
@@ -9281,28 +10047,26 @@ void *translated_tmp_material(void *instance, void *requested_material) {
                 }
                 MaterialVisualStyle updated_style =
                         read_material_visual_style(requested_material);
-                uintptr_t owner_handle = 0;
                 pthread_mutex_lock(&g_font_state_lock);
                 auto saved = g_original_tmp_states.find(instance);
-                if (saved != g_original_tmp_states.end()) {
+                if (saved != g_original_tmp_states.end() &&
+                    saved->second.owner_generation == state.owner_generation) {
                     saved->second.preserve_special_effect = false;
                     saved->second.source_material_style = updated_style;
                     uintptr_t requested_weak =
                             create_weak_object_handle(requested_material);
                     if (requested_weak != 0) {
+                        void *old_source = saved->second.source_material;
                         release_object_handle(
                                 saved->second.source_material_weak_handle);
                         saved->second.source_material = requested_material;
                         saved->second.source_material_weak_handle =
                                 requested_weak;
-                        owner_handle = saved->second.instance_weak_handle;
+                        update_material_owner_locked(requested_material, instance, saved->second,
+                                old_source, saved->second.shared_material);
                     }
                 }
                 pthread_mutex_unlock(&g_font_state_lock);
-                if (owner_handle != 0) {
-                    register_source_material_owner(
-                            requested_material, owner_handle);
-                }
             }
         }
     }
@@ -9318,6 +10082,7 @@ void replacement_tmp_set_shared_material(void *instance, void *material, const v
     g_original_tmp_set_shared_material(
             instance, translated_tmp_material(instance, material), method);
     winrate_diagnostics::bound(instance, material, "shared-bound");
+    ego_probe::binding(instance, "shared-set", material);
 }
 
 void replacement_tmp_set_material(void *instance, void *material, const void *method) {
@@ -9328,6 +10093,7 @@ void replacement_tmp_set_material(void *instance, void *material, const void *me
     g_original_tmp_set_material(
             instance, translated_tmp_material(instance, material), method);
     winrate_diagnostics::bound(instance, material, "local-bound");
+    ego_probe::binding(instance, "local-set", material);
 }
 
 void handle_material_color_mutation(
@@ -9619,16 +10385,17 @@ void on_text_mat_setter_mutated_internal(
             winrate_diagnostics::trace(state.source_material == effective_mat ? winrate_diagnostics::Kind::Status :
                              winrate_diagnostics::Kind::Anomaly, "setter-owner", tmp, effective_mat, orig_mat);
         }
-        uintptr_t owner_handle = state.instance_weak_handle;
         uintptr_t new_src_weak = state.source_material != effective_mat ?
                 create_weak_object_handle(effective_mat) : 0;
         uintptr_t new_shared_weak = state.shared_material != effective_mat ?
                 create_weak_object_handle(effective_mat) : 0;
         pthread_mutex_lock(&g_font_state_lock);
         auto saved = g_original_tmp_states.find(tmp);
-        if (saved != g_original_tmp_states.end()) {
+        if (saved != g_original_tmp_states.end() &&
+            saved->second.owner_generation == state.owner_generation) {
             saved->second.source_material_style = mat_style;
-            owner_handle = saved->second.instance_weak_handle;
+            void *old_source = saved->second.source_material;
+            void *old_shared = saved->second.shared_material;
             if (new_src_weak != 0) {
                 release_object_handle(saved->second.source_material_weak_handle);
                 saved->second.source_material = effective_mat;
@@ -9644,14 +10411,15 @@ void on_text_mat_setter_mutated_internal(
             if (accent_cleared) {
                 saved->second.preserve_special_effect = false;
             }
+            if (saved->second.instance_weak_handle != 0) {
+                update_material_owner_locked(effective_mat, tmp, saved->second,
+                        old_source, old_shared);
+                registered_any_owner = true;
+            }
         }
         pthread_mutex_unlock(&g_font_state_lock);
         if (new_src_weak != 0) release_object_handle(new_src_weak);
         if (new_shared_weak != 0) release_object_handle(new_shared_weak);
-        if (owner_handle != 0) {
-            register_source_material_owner(effective_mat, owner_handle);
-            registered_any_owner = true;
-        }
         if (accent_cleared) {
             sync_translated_tmp_materials(tmp, true);
         }
@@ -9663,6 +10431,7 @@ void on_text_mat_setter_mutated_internal(
         find_special_clone_for_source(effective_mat) != nullptr) {
         sync_material_owners_after_mutation(effective_mat, true);
     }
+    for (void *tmp : tmps) ego_probe::binding(tmp, accent_cleared ? "accent-clear" : "setter");
 }
 
 void on_text_mat_setter_mutated(void *setter) {
@@ -9885,6 +10654,7 @@ void restore_tmp_component_state(void *instance) {
     auto saved = g_original_tmp_states.find(instance);
     if (saved != g_original_tmp_states.end()) {
         state = saved->second;
+        unregister_source_material_owner_locked(state);
         g_original_tmp_states.erase(saved);
         restore = true;
     }
@@ -9987,6 +10757,7 @@ void restore_tmp_component_state(void *instance) {
                     face[0], face[1], face[2], face[3]);
         }
     }
+    ego_probe::binding(instance, "restored");
     if (state.has_line_spacing) {
         invoke_float_setter(g_tmp_set_line_spacing_info, instance, state.line_spacing);
     }
@@ -10183,6 +10954,7 @@ bool apply_translated_tmp_style(void *instance, void *managed_text,
     if (!is_bottom_battle_status_control(component_name, parent_name)) {
         restore_tmp_visual_colors(instance, state);
     }
+    if (state.identity_detail_title) return false;  // Preserve the detail panel's layout.
     if (skill_title) {
         uint64_t title_logs = g_tmp_title_style_logs.fetch_add(
                 1, std::memory_order_relaxed) + 1;
@@ -10291,14 +11063,16 @@ void *apply_tmp_component_layout_markup(void *instance, void *managed_text) {
     if (component_name != "[Text]GroupName") {
         return managed_text;
     }
-    // 某些页面会把包内换行压成空格或直接去掉。通过当前汉化包自动生成的兼容索引
-    // 恢复原始分行，确保任意人格标题都遵循包内排版，而不是只修复已知个例。
+    ComponentRect rect = read_component_rect(instance, g_tmp_get_rect_transform_info);
+    const bool narrow_card_rect = !rect.valid || rect.width <= 300.0f;
+    // 旧索引优先。尺寸未知时沿用旧排版，但不新增强制分行。
     auto package_layout = g_package_line_breaks.find(text);
     if (package_layout != g_package_line_breaks.end()) {
         text = package_layout->second;
+    } else if (rect.valid && narrow_card_rect && text.find('\n') == std::string::npos) {
+        auto title_layout = g_card_title_line_breaks.find(text);
+        if (title_layout != g_card_title_line_breaks.end()) text = title_layout->second;
     }
-    ComponentRect rect = read_component_rect(instance, g_tmp_get_rect_transform_info);
-    const bool narrow_card_rect = !rect.valid || rect.width <= 300.0f;
     const bool has_newline = text.find('\n') != std::string::npos;
     size_t line_count = 0;
     std::string formatted;
@@ -10641,7 +11415,63 @@ void *expand_story_ruby(void *instance, void *original, const std::string &text,
     return result;
 }
 
-void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_font) {
+namespace font350 {
+const char *face(void *font) {
+    if (!font) return "-";
+    if (font == g_tmp_font_asset) return "bold";
+    if (font == g_tmp_regular_font_asset) return "regular";
+    return "source";
+}
+
+// Stack lifetime is one live setter, including nested submissions. Only inspect
+// existing font / shared and local material fields, never instantiate a material.
+struct Submission {
+    void *tmp = nullptr;
+    void *target = nullptr;
+    unsigned seq = 0;
+    Kind kind = Other;
+    std::string status_summary;
+
+    void begin(void *instance, Kind k, const std::string &name, const std::string &parent,
+               const std::string &source, bool state, const std::string *matched_output = nullptr) {
+        const bool status = status_kind(k);
+        if (!sample(k, status ? Status : Legacy)) return;
+        static std::atomic<unsigned> next{0};
+        seq = next.fetch_add(1, std::memory_order_relaxed) + 1;
+        kind = k;
+        tmp = instance;
+        if (status) return;
+        const auto &matched = matched_output ? *matched_output : source;
+        trace(k, "#%u %s tmp=%p name=%.80s parent=%.80s bytes=%zu rich=%d number=%d state=%d",
+                seq, label(k), tmp, name.c_str(), parent.c_str(), source.size(),
+                matched.find('<') != std::string::npos,
+                matched.find_first_of("0123456789") != std::string::npos, state);
+        snapshot("entry");
+    }
+
+    void snapshot(const char *stage) {
+        if (!tmp) return;
+        if (status_kind(kind) && strcmp(stage, "final") && strcmp(stage, "array-final")) return;
+        void *font = g_tmp_get_font && g_tmp_get_font_info ?
+                g_tmp_get_font(tmp, g_tmp_get_font_info) : nullptr;
+        if (status_kind(kind)) {
+            trace(kind, "#%u %s tmp=%p %s %s font=%s target=%s pending=%d",
+                  seq, label(kind), tmp, status_summary.c_str(), stage, face(font), face(target),
+                  has_pending_tmp_rebuild(tmp));
+            return;
+        }
+        void *shared = invoke_object_getter(g_tmp_get_shared_material_info, tmp);
+        void *local = read_tmp_font_material_field(tmp);
+        trace(kind, "#%u %s %s font=%s/%p target=%s shared=%p local=%p pending=%d",
+                seq, label(kind), stage, face(font), font, face(target),
+                shared, local, has_pending_tmp_rebuild(tmp));
+    }
+};
+} // namespace font350
+
+void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_local_font,
+                       font350::Submission &diagnostic) {
+    ego_probe::poll();
     if (is_battle_lyric_tmp(instance)) {
         if (ensure_tmp_font() && g_tmp_font_asset != nullptr) {
             if (g_tmp_get_font != nullptr && g_tmp_set_font != nullptr &&
@@ -10693,7 +11523,37 @@ void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_fon
             const std::string parent_name = read_unity_parent_name(instance);
             const bool ending_control = is_chapter10_ending_text(component_name, parent_name);
             const bool trace_bottom = is_bottom_battle_status_control(component_name, parent_name);
+            const bool skill_voice = is_skill_voice_control(component_name, parent_name);
+            if (skill_voice) {
+                ego_probe::begin(instance, source);
+            }
             winrate_diagnostics::text(instance, source, trace_bottom, true);
+            const auto source_kind = font350::classify_tmp(source, component_name, parent_name);
+            diagnostic.begin(instance, source_kind, component_name, parent_name, source, has_pre_state);
+            // This exact Chinese paragraph is local to the scenario setter. Its
+            // parent event was translated earlier, so do not translate it again.
+            const bool event_paragraph = g_event_paragraphs.matches(component_name, parent_name, source);
+            const bool mirror_pass = limbus_text_layout::is_mirror_pass_label(
+                    component_name, parent_name, source);
+            // Resolve the name before recycled-row restoration. A new stack
+            // count is local to this submission, never a global translation.
+            auto status_match = limbus_status::Match::None;
+            if (limbus_status::control(component_name, parent_name)) {
+                std::string corrected;
+                auto match = limbus_status::resolve(g_chinese_status_names, g_keyword_name_index,
+                                                    source, corrected);
+                if (match != limbus_status::Match::None &&
+                    limbus_status::hierarchy(read_unity_ancestor_names(instance, 3))) {
+                    if (match == limbus_status::Match::Translated) {
+                        void *label = new_managed_string(corrected);
+                        if (label && remember_translation_owned_string(label)) replacement = label;
+                        else match = limbus_status::Match::None;
+                    }
+                    status_match = match;
+                }
+            }
+            const bool status_label = status_match != limbus_status::Match::None;
+            const bool local_translation = event_paragraph || mirror_pass || status_label;
             const bool ending_prefix = ending_control && matches_ending_prefix(instance, source);
             const bool typewriter_source_continuation = ending_prefix ||
                     (has_pre_state && non_ascii_source && !has_japanese_kana &&
@@ -10704,6 +11564,7 @@ void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_fon
             // row's title size/material leaks into the new numeric value.
             if (!special_cjk_continuation &&
                 !typewriter_source_continuation &&
+                !local_translation &&
                 !is_registered_translation_text(source) &&
                 g_tmp_get_font != nullptr && g_tmp_get_font_info != nullptr) {
                 void *font_before_translation =
@@ -10748,7 +11609,7 @@ void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_fon
             const bool story_ruby_input = is_story_ruby_prefix(source) &&
                     read_unity_object_name(instance) == "[Text]Serif" &&
                     read_unity_parent_name(instance) == "rect_texts";
-            if (!typewriter_source_continuation && !story_ruby_input) {
+            if (!local_translation && !typewriter_source_continuation && !story_ruby_input) {
                 void *fragment = translate_marker_fragment(instance, source);
                 replacement = fragment ? fragment : translate_managed_string(managed_text);
             }
@@ -10937,6 +11798,7 @@ void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_fon
                     parent_name.find("LastVoiceAmbience") != std::string::npos;
             const bool allow_ellipsis_restoration =
                     !display_text.empty() &&
+                    !local_translation &&
                     !story_ruby_input &&
                     !special_cjk_continuation &&
                     !(has_pre_state && pre_state.preserve_special_effect) &&
@@ -10985,7 +11847,12 @@ void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_fon
                     remember_full_skill_title(instance, display_text);
                 }
             }
-            bool translated = story_ruby_input || is_translated_managed_string(replacement);
+            bool translated = local_translation || story_ruby_input || is_translated_managed_string(replacement);
+            if (source_kind == font350::Other && replacement != managed_text)
+                diagnostic.begin(instance, font350::classify_tmp(display_text, component_name, parent_name),
+                                 component_name, parent_name, source, has_pre_state, &display_text);
+            const bool marked_before_style = translated;
+            bool checked_glyphs = false;
             const bool loading_hint_title =
                     is_loading_screen_hint_title(display_text);
             const bool battle_winrate_label =
@@ -10998,14 +11865,34 @@ void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_fon
                 (special_cjk_continuation || typewriter_source_continuation)) {
                 translated = true;
             }
+            const bool detail_title = is_skill_detail_title_control(component_name, parent_name);
+            const bool identity_skill_title = !translated && current_font != nullptr &&
+                    !mirror_reward_ui &&
+                    needs_identity_skill_title_style(source, display_text,
+                            battle_skill_banner || detail_title, battle_winrate_label,
+                            is_special_mat_control, has_japanese_kana);
+            // The panel flattens translated titles to one line. Detect fallback
+            // against the original face, including when the same TMP is reused.
+            bool mixed_info_title = false;
+            if (!translated && !is_special_mat_control && !display_text.empty() &&
+                is_info_title_control(component_name, parent_name)) {
+                void *original_font = already_chinese && has_pre_state ?
+                        resolve_live_object(pre_state.font_weak_handle, pre_state.font) : current_font;
+                ManagedObjectPin pin(original_font);
+                mixed_info_title = pin.alive() && text_requires_chinese_primary_font(
+                        original_font, strip_tmp_tags_for_glyph_preload(display_text));
+            }
+            // Keep both kinds of detail titles local to this component.
+            const bool identity_detail_title = (detail_title && identity_skill_title) || mixed_info_title;
             const bool may_be_composed_cjk_ui =
                     egogift_name || mirror_reward_ui || battle_skill_banner ||
                     battle_winrate_label || general_ui_cjk || is_special_mat_control;
             bool promoted_egogift = false;
-            if (!translated && !already_chinese && current_font != nullptr &&
-                may_be_composed_cjk_ui) {
+            if (!translated && !identity_detail_title && !already_chinese &&
+                current_font != nullptr && may_be_composed_cjk_ui) {
                 ManagedObjectPin font_pin(current_font);
-                if (font_pin.alive() &&
+                checked_glyphs = font_pin.alive();
+                if (checked_glyphs &&
                     text_requires_chinese_primary_font(current_font, display_text)) {
                     // Some formatter/truncation paths compose the final Chinese
                     // display string after individual fields were translated.
@@ -11030,6 +11917,22 @@ void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_fon
                     }
                 }
             }
+            if (diagnostic.tmp && font350::status_kind(diagnostic.kind)) {
+                const char *route = status_match == limbus_status::Match::Translated ? "mapped" :
+                                    status_label ? "chinese" : "fallback";
+                diagnostic.status_summary = "route=" + std::string(route) +
+                        " source=[" + font350::shape(source) + "] visible=[" +
+                        font350::shape(display_text) + "] before=" + font350::face(current_font);
+            } else if (diagnostic.tmp) {
+                font350::trace(diagnostic.kind, "#%u %s style original=%.80s shared=%p local=%p output=%zu replaced=%d"
+                        " marked=%d translated=%d tw=%d continuation=%d special=%d reward=%d"
+                        " eligible=%d cn=%d glyphCheck=%d promoted=%d eventParagraph=%d mirrorPass=%d",
+                        diagnostic.seq, font350::label(diagnostic.kind), current_font_name.c_str(),
+                        current_shared_mat, current_inst_mat, display_text.size(), replacement != managed_text,
+                        marked_before_style, translated, typewriter_progression, typewriter_source_continuation,
+                        is_special_mat_control, mirror_reward_ui, may_be_composed_cjk_ui,
+                        already_chinese, checked_glyphs, promoted_egogift, event_paragraph, mirror_pass);
+            }
             const char *probe_kind = known_text_probe_kind(source);
             const char *tracked_kind =
                     is_tracked_mirror_result_control(
@@ -11047,21 +11950,20 @@ void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_fon
             }
             log_short_text_diagnostic(
                     "TMP", instance, managed_text, replacement, translated);
-            const bool identity_skill_title = !translated && current_font != nullptr &&
-                    !mirror_reward_ui &&
-                    needs_identity_skill_title_style(source, display_text, battle_skill_banner,
-                            battle_winrate_label, is_special_mat_control, has_japanese_kana);
-            if ((translated || identity_skill_title) && ensure_tmp_font() &&
+            if ((translated || identity_skill_title || mixed_info_title) && ensure_tmp_font() &&
                 g_tmp_get_font != nullptr && g_tmp_set_font != nullptr) {
+                // Also finalize when reusing a Chinese font and no rebuild is pending.
+                sync_local_font = local_translation;
                 const auto loading_hint = capture_loading_hint_style(instance, loading_hint_title);
-                if (!already_chinese) {
+                if (!already_chinese || (identity_detail_title && !has_pre_state)) {
                     TmpComponentState source_state =
                             capture_tmp_component_state(
                                     instance, current_font,
-                                    count_visible_codepoints(source));
+                                    count_visible_codepoints(source), skill_voice);
                     source_state.known_text_kind =
                             tracked_kind == nullptr ? std::string() : std::string(tracked_kind);
                     source_state.use_regular_title_font = regular_styled_control;
+                    source_state.identity_detail_title = identity_detail_title;
                     source_state.use_battle_winrate_bold = battle_winrate_label;
                     source_state.preserve_source_outline = battle_winrate_label;
                     source_state.battle_winrate_text =
@@ -11070,30 +11972,31 @@ void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_fon
                     auto saved_state = g_original_tmp_states.find(instance);
                     if (saved_state != g_original_tmp_states.end()) {
                         saved_state->second.use_regular_title_font = regular_styled_control;
+                        saved_state->second.identity_detail_title = identity_detail_title;
                         saved_state->second.loading_hint = loading_hint;
                         saved_state->second.use_battle_winrate_bold = battle_winrate_label;
                         saved_state->second.preserve_source_outline = battle_winrate_label;
                         saved_state->second.preserve_special_effect =
                                 source_state.preserve_special_effect;
-                        saved_state->second.known_text_kind =
-                                tracked_kind == nullptr ? std::string() : std::string(tracked_kind);
+                        saved_state->second.track_reward_label(tracked_kind);
                         saved_state->second.battle_winrate_text =
                                 source_state.battle_winrate_text;
                         saved_state->second.source_material_style =
                                 source_state.source_material_style;
                     }
                     pthread_mutex_unlock(&g_font_state_lock);
-                    void *chinese_font = preferred_chinese_font(
+                    void *chinese_font = status_label ? g_tmp_font_asset : preferred_chinese_font(
                             source_state, component_name, parent_name);
+                    diagnostic.target = chinese_font;
                     const bool ui_or_banner =
-                            egogift_name || mirror_reward_ui || regular_styled_control ||
+                            status_label || egogift_name || mirror_reward_ui || regular_styled_control ||
                             battle_winrate_label || is_general_ui_cjk_font(source_state.font_name);
                     if (current_font != nullptr && ui_or_banner) {
                         prepend_tmp_font_fallback(
                                 current_font,
                                 g_tmp_font_asset != nullptr ? g_tmp_font_asset : chinese_font);
                     }
-                    if (ui_or_banner || source_state.preserve_special_effect) {
+                    if (ui_or_banner || identity_detail_title || source_state.preserve_special_effect) {
                         preload_cjk_glyphs(
                                 chinese_font,
                                 strip_tmp_tags_for_glyph_preload(display_text));
@@ -11106,11 +12009,11 @@ void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_fon
                     g_tmp_set_font(instance, chinese_font, g_tmp_set_font_info);
                     // Sync the first font switch after the setter, just like a complete
                     // translation. Never register partial strings as global translations.
-                    sync_ending_font = ending_prefix;
+                    sync_local_font = local_translation || ending_prefix;
                     // Rebuild UI/popup/shop and battle skill banner controls with
                     // ignoreActiveState=true so every character is resolved from
                     // the target Chinese font before the panel becomes visible.
-                    if (ui_or_banner || promoted_egogift ||
+                    if (ui_or_banner || identity_detail_title || promoted_egogift ||
                         source_state.preserve_special_effect) {
                         request_tmp_rebuild(instance);
                     }
@@ -11157,11 +12060,11 @@ void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_fon
                     auto saved_state = g_original_tmp_states.find(instance);
                     if (saved_state != g_original_tmp_states.end()) {
                         saved_state->second.use_regular_title_font = regular_styled_control;
+                        saved_state->second.identity_detail_title = identity_detail_title;
                         saved_state->second.loading_hint = loading_hint;
                         saved_state->second.use_battle_winrate_bold = battle_winrate_label;
                         saved_state->second.preserve_source_outline = battle_winrate_label;
-                        saved_state->second.known_text_kind =
-                                tracked_kind == nullptr ? std::string() : std::string(tracked_kind);
+                        saved_state->second.track_reward_label(tracked_kind);
                         saved_state->second.battle_winrate_text =
                                 battle_winrate_label ? display_text : std::string();
                     }
@@ -11174,8 +12077,9 @@ void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_fon
                                     instance, existing_state, source, display_text,
                                     component_name, parent_name);
                         }
-                        void *expected_font = preferred_chinese_font(
+                        void *expected_font = status_label ? g_tmp_font_asset : preferred_chinese_font(
                                 existing_state, component_name, parent_name);
+                        diagnostic.target = expected_font;
                         if (expected_font != nullptr && current_font != expected_font) {
                             g_tmp_set_font(instance, expected_font, g_tmp_set_font_info);
                             current_font = expected_font;
@@ -11192,6 +12096,8 @@ void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_fon
                             invoke_int_setter(g_tmp_set_font_style_info, instance,
                                               current_style & ~1);
                         }
+                    }
+                    if (strip_synthetic_bold || identity_detail_title) {
                         preload_cjk_glyphs(current_font, display_text);
                         request_tmp_rebuild(instance);
                     }
@@ -11252,6 +12158,7 @@ void *prepare_tmp_text(void *instance, void *managed_text, bool &sync_ending_fon
                 }
             }
             winrate_diagnostics::submission(instance, "prepared");
+            diagnostic.snapshot("prepared");
             // Keep the raw prefix in the progression cache. Expand only at the final
             // submission, after font selection, even for already translated strings.
             if (translated && component_name == "[Text]Serif" && parent_name == "rect_texts" &&
@@ -11292,59 +12199,85 @@ int32_t tmp_mesh_vertex_count(void *instance) {
     return vertex_count;
 }
 
-void log_known_tmp_render_state(
-        const std::string &kind, const char *stage, void *instance);
+struct MirrorRewardTarget {
+    void *instance;
+    uint64_t generation;
+    std::string kind;
+    bool retrying;
+};
 
-bool resubmit_known_tmp_text_if_empty(void *instance, const char *stage) {
-    if (instance == nullptr || !tmp_active_in_hierarchy(instance) ||
-        g_tmp_get_text_value_info == nullptr ||
-        g_original_tmp_set_text_one == nullptr ||
-        g_tmp_set_text_one_info == nullptr) {
-        return false;
-    }
-    void *current_text = invoke_object_getter(g_tmp_get_text_value_info, instance);
-    if (current_text == nullptr) return false;
-    std::string text_str = read_managed_string_value(current_text);
-    if (text_str.empty()) return false;
+// A hide can be followed immediately by a show, with no intervening activation.
+// Only inspect deactivations while a reward label has an outstanding retry.
+std::atomic<bool> g_mirror_retry_pending{false};
 
-    int32_t current_vertices = tmp_mesh_vertex_count(instance);
-    size_t expected_codepoints = count_visible_codepoints(text_str);
-    int32_t expected_min_vertices = static_cast<int32_t>(expected_codepoints) * 4;
-
-    // 仅当网格顶点确实缺失（例如 Inactive 状态下初次排版因字形未预热被跳过）时才需要补充排版；
-    // 顶点完整时绝不重复清空，避免打断 UGUI Canvas 首帧排版与破坏预制体 Mask/Stencil 材质链。
-    const bool vertices_missing = current_vertices <= 0 ||
-            (expected_min_vertices > 0 && current_vertices < expected_min_vertices);
-
-    if (!vertices_missing) {
-        return false;
-    }
-
-    void *font = g_tmp_get_font == nullptr ? nullptr :
-            g_tmp_get_font(instance, g_tmp_get_font_info);
-    if (font != nullptr) {
-        preload_cjk_glyphs(font, text_str);
-    }
-    if (g_tmp_font_asset != nullptr && font != g_tmp_font_asset) {
-        preload_cjk_glyphs(g_tmp_font_asset, text_str);
-    }
-
-    // 预载缺失 CJK 字形后，直接将原文本重新提交给 TMP 原生 setter，强制排版引擎重构几何网格
-    if (g_original_tmp_set_text_one != nullptr && g_tmp_set_text_one_info != nullptr) {
-        g_original_tmp_set_text_one(instance, current_text, g_tmp_set_text_one_info);
-    }
-    force_tmp_mesh_update(instance);
-    LT_LOGI("Known TMP text resubmitted stage=%s instance=%p name=%s parent=%s"
-            " verticesBefore=%d verticesAfter=%d expectedMin=%d text=%s",
-            stage == nullptr ? "-" : stage, instance,
-            read_unity_object_name(instance).c_str(),
-            read_unity_parent_name(instance).c_str(),
-            current_vertices, tmp_mesh_vertex_count(instance),
-            expected_min_vertices, text_str.c_str());
-    return true;
+MirrorRewardRetry *mirror_retry_locked(const MirrorRewardTarget &target) {
+    auto saved = g_original_tmp_states.find(target.instance);
+    if (saved == g_original_tmp_states.end() ||
+        saved->second.owner_generation != target.generation ||
+        saved->second.known_text_kind != target.kind) return nullptr;
+    return &saved->second.mirror_retry;
 }
 
-void finalize_tmp_text(void *instance, void *managed_text, bool sync_ending_font) {
+void reset_mirror_retry(const MirrorRewardTarget &target) {
+    pthread_mutex_lock(&g_font_state_lock);
+    if (auto *retry = mirror_retry_locked(target)) *retry = {};
+    pthread_mutex_unlock(&g_font_state_lock);
+}
+
+void resubmit_known_tmp_text_if_empty(const MirrorRewardTarget &target) {
+    void *instance = target.instance;
+    if (!g_tmp_get_text_value_info || !g_original_tmp_set_text_one || !g_tmp_set_text_one_info) return;
+    void *current_text = invoke_object_getter(g_tmp_get_text_value_info, instance);
+    const std::string text = read_managed_string_value(current_text);
+    if (text.empty()) {
+        reset_mirror_retry(target);
+        return;
+    }
+
+    const int32_t before = tmp_mesh_vertex_count(instance);
+    const int32_t expected = static_cast<int32_t>(count_visible_codepoints(text)) * 4;
+    // Keep partial-glyph recovery and leave complete UGUI meshes and masks alone.
+    if (before > 0 && before >= expected) {
+        reset_mirror_retry(target);
+        return;
+    }
+    void *font = g_tmp_get_font == nullptr ? nullptr :
+            g_tmp_get_font(instance, g_tmp_get_font_info);
+    pthread_mutex_lock(&g_font_state_lock);
+    auto *retry = mirror_retry_locked(target);
+    const bool valid = retry != nullptr;
+    const bool submit = valid && retry->allow(text, font, before, monotonic_time_ns());
+    pthread_mutex_unlock(&g_font_state_lock);
+    if (!valid) return;
+    g_mirror_retry_pending.store(true, std::memory_order_relaxed);
+
+    static thread_local uint64_t submitted = 0, skipped = 0, failed = 0;
+    if (submit) {
+        ManagedObjectPin text_pin(current_text);
+        if (!text_pin.held()) {
+            reset_mirror_retry(target);
+            return;
+        }
+        if (font) preload_cjk_glyphs(font, text);
+        if (g_tmp_font_asset && font != g_tmp_font_asset) {
+            preload_cjk_glyphs(g_tmp_font_asset, text);
+        }
+        g_original_tmp_set_text_one(instance, current_text, g_tmp_set_text_one_info);
+        if (!force_tmp_mesh_update(instance)) ++failed;
+        ++submitted;
+        if (tmp_mesh_vertex_count(instance) != before) reset_mirror_retry(target);
+    } else {
+        ++skipped;
+    }
+    if (submitted + skipped == 1 || (submitted + skipped) % 256 == 0) {
+        LT_LOGI("Mirror reward refresh submitted=%llu skipped=%llu meshCallFailed=%llu",
+                static_cast<unsigned long long>(submitted),
+                static_cast<unsigned long long>(skipped),
+                static_cast<unsigned long long>(failed));
+    }
+}
+
+void finalize_tmp_text(void *instance, void *managed_text, bool sync_local_font) {
     if (instance == nullptr || managed_text == nullptr) {
         return;
     }
@@ -11352,8 +12285,9 @@ void finalize_tmp_text(void *instance, void *managed_text, bool sync_ending_font
         return;
     }
     winrate_diagnostics::submission(instance, "text-set");
+    ego_probe::submitted(instance);
     const bool promoted_rebuild = has_pending_tmp_rebuild(instance);
-    if (!sync_ending_font && !is_translated_managed_string(managed_text) && !promoted_rebuild) {
+    if (!sync_local_font && !is_translated_managed_string(managed_text) && !promoted_rebuild) {
         return;
     }
     TmpComponentState state;
@@ -11627,101 +12561,26 @@ void finalize_ui_text(void *instance, void *managed_text) {
  * The direct mirror-dungeon exit path populates text while the panel is still
  * inactive, and TMP may not rebuild these meshes when it is subsequently shown.
  */
-void log_known_tmp_render_state(
-        const std::string &kind, const char *stage, void *instance) {
-    if (kind.empty() || instance == nullptr) return;
-    bool active_in_hierarchy = false;
-    void *game_object = invoke_object_getter(g_component_get_game_object_info, instance);
-    invoke_bool_getter(
-            g_game_object_get_active_in_hierarchy_info, game_object,
-            &active_in_hierarchy);
-    float alpha = -1.0f;
-    const bool has_alpha = invoke_float_getter(
-            g_tmp_get_alpha_info, instance, &alpha);
-    int32_t max_visible = -1;
-    int32_t first_visible = -1;
-    const bool has_max_visible = invoke_int_getter(
-            g_tmp_get_max_visible_info, instance, &max_visible);
-    const bool has_first_visible = invoke_int_getter(
-            g_tmp_get_first_visible_info, instance, &first_visible);
-    float color[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
-    const bool has_color = invoke_color_getter(
-            g_tmp_get_text_color_info, instance, color);
-    void *font = g_tmp_get_font == nullptr ? nullptr :
-            g_tmp_get_font(instance, g_tmp_get_font_info);
-    int32_t font_style = -1;
-    invoke_int_getter(g_tmp_get_font_style_info, instance, &font_style);
-    int32_t character_count = -1;
-    int32_t line_count = -1;
-    void *text_info = invoke_object_getter(g_tmp_get_text_info_info, instance);
-    if (text_info != nullptr) {
-        invoke_int_getter(
-                find_inherited_runtime_method(text_info, "get_characterCount", 0),
-                text_info, &character_count);
-        invoke_int_getter(
-                find_inherited_runtime_method(text_info, "get_lineCount", 0),
-                text_info, &line_count);
-    }
-    int32_t vertex_count = -1;
-    void *mesh = invoke_object_getter(g_tmp_get_mesh_info, instance);
-    if (mesh != nullptr) {
-        invoke_int_getter(
-                find_inherited_runtime_method(mesh, "get_vertexCount", 0),
-                mesh, &vertex_count);
-    }
-    int32_t material_count = 0;
-    void *materials = read_tmp_material_collection(instance);
-    read_collection_count(materials, &material_count);
-    void *first_material = material_count > 0 ?
-            read_collection_item(materials, 0) : nullptr;
-    LT_LOGI("Known TMP render state kind=%s stage=%s instance=%p name=%s parent=%s"
-            " active=%d alpha=%d(%.3f) maxVisible=%d firstVisible=%d"
-            " color=%d(%.3f,%.3f,%.3f,%.3f)"
-            " font=%p fontName=%s fontStyle=%d chars=%d lines=%d vertices=%d"
-            " materials=%d materialName=%s",
-            kind.c_str(), stage == nullptr ? "-" : stage, instance,
-            read_unity_object_name(instance).c_str(),
-            read_unity_parent_name(instance).c_str(),
-            active_in_hierarchy ? 1 : 0, has_alpha ? 1 : 0, alpha,
-            has_max_visible ? max_visible : -1,
-            has_first_visible ? first_visible : -1,
-            has_color ? 1 : 0, color[0], color[1], color[2], color[3],
-            font, font == nullptr ? "" : read_unity_object_name(font).c_str(),
-            font_style, character_count, line_count, vertex_count,
-            material_count,
-            first_material == nullptr ? "" : read_unity_object_name(first_material).c_str());
-}
-
-void refresh_known_tmp_text_targets() {
-    std::vector<std::pair<void *, std::string>> targets;
+void refresh_known_tmp_text_targets(bool activating) {
+    std::vector<MirrorRewardTarget> targets;
     pthread_mutex_lock(&g_font_state_lock);
-    for (auto &entry : g_original_tmp_states) {
-        TmpComponentState &state = entry.second;
-        if (state.known_text_kind.empty() ||
-            state.instance_weak_handle == 0 ||
-            g_gchandle_get_target == nullptr ||
-            g_gchandle_get_target(state.instance_weak_handle) != entry.first) {
-            continue;
-        }
-        targets.push_back({entry.first, state.known_text_kind});
+    for (const auto &entry : g_original_tmp_states) {
+        const TmpComponentState &state = entry.second;
+        if (state.known_text_kind.empty() || (!activating && !state.mirror_retry.attempts) ||
+            !resolve_live_object(state.instance_weak_handle, entry.first)) continue;
+        targets.push_back({entry.first, state.owner_generation, state.known_text_kind,
+                           state.mirror_retry.attempts != 0});
     }
     pthread_mutex_unlock(&g_font_state_lock);
     for (const auto &target : targets) {
-        void *instance = target.first;
-        ManagedObjectPin instance_pin(instance);
+        ManagedObjectPin instance_pin(target.instance);
         if (!instance_pin.alive()) continue;
-        if (!tmp_active_in_hierarchy(instance)) continue;
-        const bool resubmitted =
-                resubmit_known_tmp_text_if_empty(instance, "activation");
-        static std::atomic<uint64_t> activation_probes{0};
-        const uint64_t probe =
-                activation_probes.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (resubmitted || probe <= 120) {
-            log_known_tmp_render_state(target.second, "activation", instance);
-            LT_LOGI("Known TMP activation refresh kind=%s instance=%p name=%s parent=%s",
-                    target.second.c_str(), instance,
-                    read_unity_object_name(instance).c_str(),
-                    read_unity_parent_name(instance).c_str());
+        if (!tmp_active_in_hierarchy(target.instance)) {
+            if (target.retrying) reset_mirror_retry(target);
+        } else if (activating) {
+            resubmit_known_tmp_text_if_empty(target);
+        } else {
+            g_mirror_retry_pending.store(true, std::memory_order_relaxed);
         }
     }
 }
@@ -11793,8 +12652,9 @@ void invoke_tmp_char_text(
     }
     const std::string source = read_managed_string_value(managed_text);
     const char *probe_kind = known_text_probe_kind(source);
-    bool sync_ending_font = false;
-    void *replacement = prepare_tmp_text(instance, managed_text, sync_ending_font);
+    bool sync_local_font = false;
+    font350::Submission diagnostic;
+    void *replacement = prepare_tmp_text(instance, managed_text, sync_local_font, diagnostic);
     if (g_suppress_tmp_text_submission) {
         return;
     }
@@ -11814,7 +12674,9 @@ void invoke_tmp_char_text(
             }
         }
         g_original_tmp_set_text_one(instance, replacement, g_tmp_set_text_one_info);
-        finalize_tmp_text(instance, replacement, sync_ending_font);
+        diagnostic.snapshot("setter");
+        finalize_tmp_text(instance, replacement, sync_local_font);
+        diagnostic.snapshot("final");
         return;
     }
     if (probe_kind != nullptr) {
@@ -11829,7 +12691,9 @@ void invoke_tmp_char_text(
     } else if (original_char != nullptr) {
         original_char(instance, array, method);
     }
-    if (sync_ending_font) finalize_tmp_text(instance, replacement, true);
+    if (sync_local_font) finalize_tmp_text(instance, replacement, true);
+    else ego_probe::submitted(instance);
+    diagnostic.snapshot("array-final");
     winrate_diagnostics::submission(instance, "array-set");
 }
 
@@ -11874,31 +12738,42 @@ void replacement_game_object_set_active(
         g_original_game_object_set_active(instance, active, method);
     }
     if (refresh_after_activation) {
-        refresh_known_tmp_text_targets();
+        refresh_known_tmp_text_targets(true);
+        g_refreshing_known_tmp_targets = false;
+    } else if (!active && !g_refreshing_known_tmp_targets &&
+               g_mirror_retry_pending.exchange(false, std::memory_order_relaxed)) {
+        g_refreshing_known_tmp_targets = true;
+        refresh_known_tmp_text_targets(false);
         g_refreshing_known_tmp_targets = false;
     }
 }
 
 void replacement_tmp_set_text(void *instance, void *managed_text, const void *method) {
     g_suppress_tmp_text_submission = false;
-    bool sync_ending_font = false;
-    void *replacement = prepare_tmp_text(instance, managed_text, sync_ending_font);
+    bool sync_local_font = false;
+    font350::Submission diagnostic;
+    void *replacement = prepare_tmp_text(instance, managed_text, sync_local_font, diagnostic);
     if (g_suppress_tmp_text_submission) {
         return;
     }
     g_original_tmp_set_text(instance, replacement, method);
-    finalize_tmp_text(instance, replacement, sync_ending_font);
+    diagnostic.snapshot("setter");
+    finalize_tmp_text(instance, replacement, sync_local_font);
+    diagnostic.snapshot("final");
 }
 
 void replacement_tmp_set_text_one(void *instance, void *managed_text, const void *method) {
     g_suppress_tmp_text_submission = false;
-    bool sync_ending_font = false;
-    void *replacement = prepare_tmp_text(instance, managed_text, sync_ending_font);
+    bool sync_local_font = false;
+    font350::Submission diagnostic;
+    void *replacement = prepare_tmp_text(instance, managed_text, sync_local_font, diagnostic);
     if (g_suppress_tmp_text_submission) {
         return;
     }
     g_original_tmp_set_text_one(instance, replacement, method);
-    finalize_tmp_text(instance, replacement, sync_ending_font);
+    diagnostic.snapshot("setter");
+    finalize_tmp_text(instance, replacement, sync_local_font);
+    diagnostic.snapshot("final");
 }
 
 void replacement_ui_set_text(void *instance, void *managed_text, const void *method) {
@@ -12324,13 +13199,16 @@ void replacement_battle_lyrics_reset_presentation_color(
 void replacement_tmp_set_text_string(void *instance, void *managed_text, bool sync_input,
                                      const void *method) {
     g_suppress_tmp_text_submission = false;
-    bool sync_ending_font = false;
-    void *replacement = prepare_tmp_text(instance, managed_text, sync_ending_font);
+    bool sync_local_font = false;
+    font350::Submission diagnostic;
+    void *replacement = prepare_tmp_text(instance, managed_text, sync_local_font, diagnostic);
     if (g_suppress_tmp_text_submission) {
         return;
     }
     g_original_tmp_set_text_string(instance, replacement, sync_input, method);
-    finalize_tmp_text(instance, replacement, sync_ending_font);
+    diagnostic.snapshot("setter");
+    finalize_tmp_text(instance, replacement, sync_local_font);
+    diagnostic.snapshot("final");
 }
 
 int32_t replacement_get_language(void *instance, const void *method) {
@@ -12367,6 +13245,35 @@ bool read_string(FILE *file, std::string *value) {
     if (!read_u32(file, &size) || size > kMaxStringBytes) return false;
     value->resize(size);
     return read_exact(file, size == 0 ? nullptr : &(*value)[0], size);
+}
+
+void rebuild_card_title_line_break_index() {
+    g_card_title_line_breaks.clear();
+    std::unordered_set<std::string> excluded;
+    const auto add_variant = [&excluded](const std::string &flat, const std::string &title) {
+        if (flat.empty()) return;
+        auto result = g_card_title_line_breaks.emplace(flat, title);
+        if (!result.second && result.first->second != title) excluded.insert(flat);
+    };
+    for (const auto &entry : g_context_index) {
+        // 上下文键为 identity + 分隔符 + field + 分隔符 + 日文原文。
+        const size_t separator = entry.first.find('\x1f');
+        if (separator == std::string::npos ||
+            entry.first.compare(separator + 1, 6, "title\x1f") != 0) continue;
+        const auto &title = entry.second;
+        if (title.find('\n') == std::string::npos) {
+            excluded.insert(title);
+            continue;
+        }
+        std::string flat = title;
+        std::replace(flat.begin(), flat.end(), '\n', ' ');
+        add_variant(flat, title);
+        flat = title;
+        flat.erase(std::remove(flat.begin(), flat.end(), '\n'), flat.end());
+        add_variant(flat, title);
+    }
+    // 统一排除同名单行和分行冲突，结果与上下文遍历顺序无关。
+    for (const auto &key : excluded) g_card_title_line_breaks.erase(key);
 }
 
 void rebuild_package_line_break_index(
@@ -12631,12 +13538,20 @@ bool load_index_file(const char *path) {
     g_terms.swap(loaded_terms);
     g_fallback_index.swap(loaded_fallback);
     g_context_index.swap(loaded_context);
+    extract_mirror_theme_titles(g_context_index);
+    LT_LOGI("Mirror theme translated titles=%zu", g_mirror_theme_titles.size());
     g_subtitle_index.clear();
     for (const auto &entry : g_context_index) g_subtitle_index.add(entry.first, entry.second);
     LT_LOGI("Story subtitle aligned lines=%zu", g_subtitle_index.size());
     g_battle_hint_index.swap(loaded_battle_hint);
     g_keyword_alias_index.swap(loaded_keyword_aliases);
     g_keyword_name_index.swap(loaded_keyword_names);
+    limbus_status::rebuild(g_chinese_status_names, g_keyword_alias_index, g_keyword_name_index,
+            [](const std::string &name) {
+                std::u16string chars;
+                return !contains_japanese_kana(name) && utf8_to_utf16(name, &chars) &&
+                       std::any_of(chars.begin(), chars.end(), is_cjk_display_character);
+            });
     g_story_ruby_lines.clear();
     for (const auto *table : {&g_index, &g_fallback_index, &g_context_index}) {
         for (const auto &entry : *table) {
@@ -12651,19 +13566,27 @@ bool load_index_file(const char *path) {
     rebuild_rich_text_canonical_index();
     rebuild_package_line_break_index(g_index);
     rebuild_package_line_break_index(g_fallback_index);
+    rebuild_card_title_line_break_index();
     rebuild_line_fragment_index(g_index, g_fallback_index);
+    g_event_paragraphs.rebuild(g_context_index, g_index, g_fallback_index,
+            [](const std::string &line) {
+                std::u16string chars;
+                return !contains_japanese_kana(line) && utf8_to_utf16(line, &chars) &&
+                       std::any_of(chars.begin(), chars.end(), is_cjk_display_character);
+            });
+    LT_LOGI("Battle event translated paragraphs=%zu", g_event_paragraphs.size());
     rebuild_term_trie();
     rebuild_keyword_name_trie();
     LT_LOGI("Loaded Japanese full-text translation index entries=%zu terms=%zu fallback=%zu "
             "context=%zu battleHints=%zu keywordAliases=%zu keywordNames=%zu"
-            " richTextCanonical=%zu lineBreaks=%zu lineFragments=%zu path=%s",
+            " richTextCanonical=%zu lineBreaks=%zu lineFragments=%zu cardTitleBreaks=%zu path=%s",
             g_index.size(), g_terms.size(), g_fallback_index.size(),
             g_context_index.size(), g_battle_hint_index.size(),
             g_keyword_alias_index.size(),
             g_keyword_name_index.size(),
             g_rich_text_canonical_index.size(),
             g_package_line_breaks.size(),
-            g_line_fragment_index.size(), path);
+            g_line_fragment_index.size(), g_card_title_line_breaks.size(), path);
     return true;
 }
 
@@ -13518,12 +14441,8 @@ bool report_il2cpp_resolver(const MappedElfResolver &resolver, bool query_domain
             class_get_method_from_name(tmp_text_class, "get_alpha", 0);
     const void *tmp_set_alpha_method = tmp_text_class == nullptr ? nullptr :
             class_get_method_from_name(tmp_text_class, "set_alpha", 1);
-    const void *tmp_get_max_visible_method = tmp_text_class == nullptr ? nullptr :
-            class_get_method_from_name(tmp_text_class, "get_maxVisibleCharacters", 0);
     const void *tmp_set_max_visible_method = tmp_text_class == nullptr ? nullptr :
             class_get_method_from_name(tmp_text_class, "set_maxVisibleCharacters", 1);
-    const void *tmp_get_first_visible_method = tmp_text_class == nullptr ? nullptr :
-            class_get_method_from_name(tmp_text_class, "get_firstVisibleCharacter", 0);
     const void *tmp_set_first_visible_method = tmp_text_class == nullptr ? nullptr :
             class_get_method_from_name(tmp_text_class, "set_firstVisibleCharacter", 1);
     const void *tmp_get_text_color_method = find_inherited_method(
@@ -13558,8 +14477,6 @@ bool report_il2cpp_resolver(const MappedElfResolver &resolver, bool query_domain
     }
     const void *tmp_get_rect_transform_method = tmp_text_class == nullptr ? nullptr :
             class_get_method_from_name(tmp_text_class, "get_rectTransform", 0);
-    const void *tmp_get_text_info_method = tmp_text_class == nullptr ? nullptr :
-            class_get_method_from_name(tmp_text_class, "get_textInfo", 0);
     const void *tmp_get_mesh_method = tmp_text_class == nullptr ? nullptr :
             class_get_method_from_name(tmp_text_class, "get_mesh", 0);
     const void *tmp_get_text_value_method = tmp_text_class == nullptr ? nullptr :
@@ -13904,9 +14821,7 @@ bool report_il2cpp_resolver(const MappedElfResolver &resolver, bool query_domain
         g_tmp_set_margin_info = tmp_set_margin_method;
         g_tmp_get_alpha_info = tmp_get_alpha_method;
         g_tmp_set_alpha_info = tmp_set_alpha_method;
-        g_tmp_get_max_visible_info = tmp_get_max_visible_method;
         g_tmp_set_max_visible_info = tmp_set_max_visible_method;
-        g_tmp_get_first_visible_info = tmp_get_first_visible_method;
         g_tmp_set_first_visible_info = tmp_set_first_visible_method;
         g_tmp_get_text_color_info = tmp_get_text_color_method;
         g_tmp_set_text_color_info = tmp_set_text_color_method;
@@ -13920,7 +14835,6 @@ bool report_il2cpp_resolver(const MappedElfResolver &resolver, bool query_domain
         g_tmp_force_mesh_update_arg_count = tmp_force_mesh_update_arg_count;
         g_tmp_get_rect_transform_info = tmp_get_rect_transform_method;
         g_tmp_get_preferred_width_info = tmp_get_preferred_width_method;
-        g_tmp_get_text_info_info = tmp_get_text_info_method;
         g_tmp_get_mesh_info = tmp_get_mesh_method;
         g_tmp_get_text_value_info = tmp_get_text_value_method;
         g_ui_get_font_info = ui_get_font_method;
@@ -14888,6 +15802,7 @@ void configure_limbus_translation_runtime(const char *active_index_pointer) {
     }
     pthread_mutex_lock(&g_lock);
     snprintf(g_active_pointer, sizeof(g_active_pointer), "%s", active_index_pointer);
+    limbus_trace::configure(active_index_pointer);
     g_resolver_reported = false;
     g_probe_started = false;
     g_il2cpp_path[0] = 0;
@@ -14896,11 +15811,14 @@ void configure_limbus_translation_runtime(const char *active_index_pointer) {
     g_terms.clear();
     g_fallback_index.clear();
     g_context_index.clear();
+    g_event_paragraphs.clear();
     g_subtitle_index.clear();
     g_battle_hint_index.clear();
     g_keyword_alias_index.clear();
     g_keyword_name_index.clear();
+    g_chinese_status_names.clear();
     g_package_line_breaks.clear();
+    g_card_title_line_breaks.clear();
     g_line_fragment_index.clear();
     g_term_trie.clear();
     g_keyword_name_trie.clear();

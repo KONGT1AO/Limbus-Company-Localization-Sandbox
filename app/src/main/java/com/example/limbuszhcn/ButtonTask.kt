@@ -19,6 +19,7 @@ internal data class ButtonTask(
     val startedAtMs: Long = 0,
     val motion: CompletionMotion = CompletionMotion.Full
 ) {
+    val launching get() = kind == TaskKind.Launch || kind == TaskKind.Restart
     val useRestartButton get() = kind == TaskKind.Restart
     val showBoth get() = runningAtStart || useRestartButton
 
@@ -35,35 +36,35 @@ internal data class ButtonTask(
             .trim().ifBlank { kind.success }
     }
 
-    fun label(update: TaskProgress): String {
+    fun label(update: TaskProgress, percent: Int): String {
         when (outcome) {
             TaskOutcome.Success -> return kind.success
             TaskOutcome.Failed -> return "处理失败"
             TaskOutcome.Cancelled -> return "已取消"
             null -> Unit
         }
-        return stageLabel(update)
+        return stageLabel(update, percent)
     }
 
-    fun stageLabel(update: TaskProgress): String {
+    fun stageLabel(update: TaskProgress, percent: Int): String {
         val stage = when {
             update.unit != "B" -> update.stage
             kind == TaskKind.Full -> "正在下载全量汉化"
             kind == TaskKind.Incremental -> "正在下载增量补丁"
             else -> update.stage
         }.removeSuffix("...")
-        return update.percent?.let { "$stage  $it%" } ?: "$stage…"
+        return if (launching) "$stage…" else "$stage  $percent%"
     }
 
-    fun hint(update: TaskProgress, idleHint: String): String {
+    fun hint(update: TaskProgress, idleHint: String, percent: Int): String {
         when (outcome) {
             TaskOutcome.Success, TaskOutcome.Cancelled -> return idleHint
             TaskOutcome.Failed -> return "请查看页面中的错误提示"
             null -> Unit
         }
         val detail = update.detail()
-        if (update.launchStep > 0) {
-            val step = "${kind.title} · 步骤 ${update.launchStep}/4"
+        if (launching) {
+            val step = "${kind.title} · $percent%"
             return if (detail.isEmpty()) step else "$step · $detail"
         }
         return detail.ifEmpty { kind.title }

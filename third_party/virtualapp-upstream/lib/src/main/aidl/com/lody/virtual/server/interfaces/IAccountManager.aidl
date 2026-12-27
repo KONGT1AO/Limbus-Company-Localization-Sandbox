@@ -87,4 +87,6 @@ interface IAccountManager{
 
     boolean addAccountExplicitlyWithVisibility(int userId,in  Account account, String password,in  Bundle extras,
                                                in Map visibility);
+    Bundle getSandboxGoogleAccounts();
+    String removeSandboxGoogleAccount(String instanceId, in String[] expectedIds);
 }

@@ -12,6 +12,76 @@ import org.junit.Test
  * 验证公开诊断包写入前的敏感信息脱敏与长度限制。
  */
 class DebugLogExporterTest {
+    @Test
+    fun removesLoginUrlsAndEncodedAddressesFromTextAndBinary() {
+        val sample = "before https://accounts.google.com/login?Email=alice%40example.org#private " +
+            "Email=bravo%2Btest%40example%2Eorg&nested=charlie%2540example.org after"
+        val raw = sample.toByteArray()
+        val binary = raw.redactedBinaryCopy()
+        assertEquals(raw.size, binary.size)
+        for (safe in listOf(sample.redactedAndBounded(1024), String(binary))) {
+            for (privatePart in listOf("alice", "bravo", "charlie", "private", "example", "accounts.google")) {
+                assertFalse(safe.contains(privatePart))
+            }
+            assertTrue(safe.startsWith("before") && safe.endsWith("after"))
+        }
+    }
+
+    @Test
+    fun exportsOnlyEgoTracePairInOrderWithBoundedRedactedTail() {
+        val dir = java.nio.file.Files.createTempDirectory("ego-trace").toFile()
+        val previous = File(dir, "ego337.previous.log")
+        val current = File(dir, "ego337.log")
+        val other = File(dir, "other.log")
+        try {
+            val logs = linkedMapOf<String, String>()
+            other.writeText("unrelated")
+            exportNativeTraces(dir) { key, value -> logs[key] = value }
+            assertTrue(logs.isEmpty())
+            previous.writeText("before token=sensitive")
+            current.writeText("first\n" + "ok\n".repeat(350000) + "after")
+            exportNativeTraces(dir) { key, value -> logs[key] = value }
+            assertEquals(listOf(previous.name, current.name), logs.keys.toList())
+            assertFalse(logs.getValue(previous.name).contains("sensitive"))
+            val body = logs.getValue(current.name)
+            assertEquals(1024 * 1024, body.toByteArray().size)
+            assertTrue(body.endsWith("after"))
+        } finally {
+            listOf(previous, current, other, dir).forEach { it.delete() }
+        }
+    }
+
+    @Test
+    fun exportsStatusTracePairAlongsideEgoWithoutLosingChineseOrLeakingSecrets() {
+        val dir = java.nio.file.Files.createTempDirectory("status-trace").toFile()
+        val previous = File(dir, "font353.previous.log")
+        val current = File(dir, "font353.log")
+        val ego = File(dir, "ego337.log")
+        val other = File(dir, "font353.unrelated.log")
+        try {
+            val logs = linkedMapOf<String, String>()
+            val label = "Font353 #12 breath visible=[呼吸法 17]"
+            current.writeText("discard\n" + "x".repeat(1024 * 1024) + "\n$label\n")
+            other.writeText("unrelated")
+            exportNativeTraces(dir) { key, body -> logs[key] = body }
+            assertEquals(listOf(current.name), logs.keys.toList())
+            val tail = logs.getValue(current.name)
+            assertTrue(tail.toByteArray().size <= 1024 * 1024)
+            assertFalse(tail.contains("discard"))
+            assertTrue(tail.endsWith("$label\n"))
+            logs.clear()
+            previous.writeText("Font353 #9 breath token=sensitive\n")
+            ego.writeText("[Ego337] submitted")
+            exportNativeTraces(dir) { key, body -> logs[key] = body }
+            assertEquals(listOf(ego.name, previous.name, current.name), logs.keys.toList())
+            assertFalse(logs.getValue(previous.name).contains("sensitive"))
+            assertEquals("[Ego337] submitted", logs[ego.name])
+            assertEquals(tail, logs[current.name])
+        } finally {
+            listOf(previous, current, ego, other, dir).forEach { it.delete() }
+        }
+    }
+
     /** 验证原生 SIGSEGV 记录会进入诊断包，并继续执行脱敏与大小限制。 */
     @Test
     fun readsNativeSignalDiagnosticWithRedactionAndBound() {

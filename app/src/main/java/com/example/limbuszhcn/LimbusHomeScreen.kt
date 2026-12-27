@@ -6,11 +6,9 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -56,7 +54,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -86,6 +85,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.limbuszhcn.container.CachedPatchMetadata
 import com.example.limbuszhcn.container.ContainerStatus
+import com.example.limbuszhcn.container.SandboxAccounts
+import com.example.limbuszhcn.container.AccountGuard
+import com.example.limbuszhcn.container.SandboxAccount
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.example.limbuszhcn.gamefs.PatchInstallSummary
 import com.example.limbuszhcn.ui.ReleaseNotesMarkdownBox
 import com.example.limbuszhcn.ui.theme.LimbusSuccess
@@ -125,6 +129,9 @@ private val ControlShape = CutCornerShape(
 @Composable
 internal fun LimbusPeScreenRedesign(
     containerStatus: ContainerStatus,
+    accountRefresh: Int = 0,
+    readGoogleAccounts: () -> SandboxAccounts? = { null },
+    onRemoveGoogleAccount: (String, SandboxAccounts) -> Unit = { _, _ -> },
     lastInstall: PatchInstallSummary?,
     cachedMeta: CachedPatchMetadata?,
     fontStatus: String,
@@ -188,6 +195,13 @@ internal fun LimbusPeScreenRedesign(
     var selectedTab by remember { mutableStateOf(HostTab.Launch) }
     var showSettings by remember { mutableStateOf(false) }
 
+    // The update keeps running when the user leaves Settings.
+    val download = launcherUpdateState as? LauncherUpdateState.Downloading
+    val ready = launcherUpdateState as? LauncherUpdateState.ReadyToInstall
+    val apkProgress = rememberProgress(
+        (download?.release ?: ready?.release)?.updateKey,
+        TaskKind.Other, download?.progress, complete = ready != null
+    )
     val busy = buttonTask != null
     BackHandler(enabled = showSettings || busy) {
         showSettings = false
@@ -275,6 +289,7 @@ internal fun LimbusPeScreenRedesign(
                         forceOpenGlEsEnabled = forceOpenGlEsEnabled,
                         onToggleForceOpenGlEs = onToggleForceOpenGlEs,
                         launcherUpdateState = launcherUpdateState,
+                        apkProgress = apkProgress,
                         onCheckLauncherUpdateClick = onCheckLauncherUpdateClick,
                         onDownloadLauncherUpdateClick = onDownloadLauncherUpdateClick,
                         onCancelLauncherUpdateDownloadClick = onCancelLauncherUpdateDownloadClick,
@@ -327,6 +342,10 @@ internal fun LimbusPeScreenRedesign(
 
                         HostTab.Maintenance -> MaintenancePage(
                             containerStatus = containerStatus,
+                            accountRefresh = accountRefresh,
+                            readGoogleAccounts = readGoogleAccounts,
+                            onRemoveGoogleAccount = onRemoveGoogleAccount,
+                            gameRunning = gameRunning,
                             busy = busy,
                             message = message,
                             onSyncInstalledGame = onSyncInstalledGame,
@@ -541,6 +560,8 @@ private fun TerminalBottomBar(
     val busy = task != null
     val showBoth = task?.showBoth ?: gameRunning
     val update = progress()
+    val overall = rememberProgress(task?.startedAtMs, task?.kind ?: TaskKind.Other,
+        update.takeIf { task != null && task.outcome == null })
     Surface(
         color = MaterialTheme.colorScheme.background,
         tonalElevation = 0.dp,
@@ -557,7 +578,7 @@ private fun TerminalBottomBar(
                 tween(180), label = "Task result"
             )
             Text(
-                text = resultHint ?: task?.hint(update, launchHint) ?: launchHint,
+                text = resultHint ?: task?.hint(update, launchHint, overall.percent) ?: launchHint,
                 modifier = Modifier.fillMaxWidth(),
                 maxLines = if (busy || resultHint != null) 1 else Int.MAX_VALUE,
                 overflow = TextOverflow.Ellipsis,
@@ -565,7 +586,7 @@ private fun TerminalBottomBar(
                 style = MaterialTheme.typography.labelSmall,
                 textAlign = TextAlign.Center
             )
-            TaskButtonSlot(task?.takeUnless { it.useRestartButton }, update, completionMillis, onCancelTask) {
+            TaskButtonSlot(task?.takeUnless { it.useRestartButton }, update, overall, completionMillis, onCancelTask) {
                 MotionButton(
                     onClick = { if (!busy) onLaunchGameClick() },
                     enabled = !busy || task?.outcome == TaskOutcome.Success && !task.useRestartButton,
@@ -587,7 +608,7 @@ private fun TerminalBottomBar(
                 }
             }
             if (showBoth) {
-                TaskButtonSlot(task?.takeIf { it.useRestartButton }, update, completionMillis) {
+                TaskButtonSlot(task?.takeIf { it.useRestartButton }, update, overall, completionMillis) {
                     MotionOutlinedButton(
                         onClick = { if (!busy) onRestartGameClick() },
                         enabled = !busy || task?.outcome == TaskOutcome.Success && task.useRestartButton,
@@ -1623,8 +1644,124 @@ private fun formatPatchSize(bytes: Long): String {
 }
 
 @Composable
+private fun SandboxGoogleAccountsCard(
+    available: Boolean,
+    refresh: Int,
+    busy: Boolean,
+    gameRunning: Boolean,
+    readAccounts: () -> SandboxAccounts?,
+    onRemove: (String, SandboxAccounts) -> Unit
+) {
+    var accounts by remember(available, refresh, gameRunning) { mutableStateOf<SandboxAccounts?>(null) }
+    var loading by remember(available, refresh, gameRunning) { mutableStateOf(available) }
+    var reload by remember { mutableStateOf(0) }
+    var selected by remember(available, refresh, gameRunning, busy) { mutableStateOf<SandboxAccount?>(null) }
+    var confirming by remember(available, refresh, gameRunning, busy) { mutableStateOf<SandboxAccount?>(null) }
+    var changed by remember(available, refresh, gameRunning) { mutableStateOf(false) }
+    LaunchedEffect(available, refresh, gameRunning, reload) {
+        if (available) {
+            loading = true
+            val before = accounts
+            val current = withContext(Dispatchers.IO) { readAccounts() }
+            accounts = current
+            val candidate = selected
+            selected = null
+            changed = false
+            if (candidate != null && current != null && before != null) {
+                if (current.canTarget(candidate.id, before)) confirming = candidate
+                else changed = true
+            }
+            loading = false
+        }
+    }
+    val snapshot = accounts
+    val labels = snapshot?.rows
+    val idle = !gameRunning && !busy && !loading && snapshot?.guard == AccountGuard.STOPPED
+    SectionCard(
+        title = "沙盒 Google 账号",
+        badge = when {
+            loading -> "读取中"
+            labels == null -> "暂不可用"
+            labels.isEmpty() -> "未添加"
+            else -> "已添加 ${labels.size} 个"
+        }
+    ) {
+        labels?.forEachIndexed { index, row ->
+            androidx.compose.runtime.key(row.id) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("账号 ${index + 1}", style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(row.label, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                    }
+                    MotionOutlinedButton(
+                        enabled = idle && !row.ambiguous,
+                        onClick = { selected = row; reload++ },
+                        shape = ControlShape
+                    ) {
+                        Text("移除账号", color = if (idle && !row.ambiguous) MaterialTheme.colorScheme.error
+                            else androidx.compose.ui.graphics.Color.Unspecified)
+                    }
+                }
+            }
+        }
+        Text(
+            text = when {
+                loading -> "正在读取沙盒账号…"
+                labels == null -> "暂时无法读取沙盒账号，请稍后重新进入维护页。"
+                labels.isEmpty() -> "沙盒中尚未添加 Google 账号。"
+                gameRunning -> "请先完全退出游戏，再管理沙盒账号。"
+                snapshot.guard == AccountGuard.BUSY -> "游戏或登录仍在进行，请结束后刷新。"
+                snapshot.guard == AccountGuard.UNKNOWN -> "无法确认游戏和登录状态，暂不能移除账号。"
+                changed -> "账号列表已变化，请重新核对。"
+                labels.any { it.ambiguous } -> "无法通过脱敏信息区分的账号暂不能移除。"
+                else -> "仅显示沙盒中已添加的账号，登录状态以游戏内为准。"
+            },
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall
+        )
+        if (!busy && !loading && available && !gameRunning && snapshot?.guard != AccountGuard.STOPPED) {
+            MotionTextButton(onClick = { reload++ }) { Text("刷新账号状态") }
+        }
+    }
+    MotionDialog(confirming.takeIf { idle }) { row, motion ->
+        AlertDialog(
+            modifier = motion,
+            shape = PanelShape,
+            onDismissRequest = { confirming = null },
+            title = { Text("移除沙盒 Google 账号？", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(row.label, fontWeight = FontWeight.Bold)
+                    Text("此操作将清除该账号在沙盒中的本地记录和登录凭据，不会删除手机系统中的 Google 账号、游戏存档或已下载的游戏资源。")
+                    Text("移除后，游戏可能仍保留当前登录状态。如需重新登录，请在游戏标题页点击「切换账号」。")
+                    Text("请确保你仍能完成该账号的 Google 身份验证。")
+                }
+            },
+            dismissButton = { MotionTextButton(onClick = { confirming = null }) { Text("取消") } },
+            confirmButton = {
+                MotionTextButton(onClick = {
+                    if (idle && confirming?.id == row.id && snapshot != null) {
+                        confirming = null
+                        onRemove(row.id, snapshot)
+                    }
+                }) { Text("确认移除", color = MaterialTheme.colorScheme.error) }
+            }
+        )
+    }
+}
+
+@Composable
 private fun MaintenancePage(
     containerStatus: ContainerStatus,
+    accountRefresh: Int,
+    readGoogleAccounts: () -> SandboxAccounts?,
+    onRemoveGoogleAccount: (String, SandboxAccounts) -> Unit,
+    gameRunning: Boolean,
     busy: Boolean,
     message: String,
     onSyncInstalledGame: () -> Unit,
@@ -1668,6 +1805,8 @@ private fun MaintenancePage(
                 Text("手动重新同步宿主机游戏 APK")
             }
         }
+        SandboxGoogleAccountsCard(containerStatus.available, accountRefresh, busy, gameRunning,
+            readGoogleAccounts, onRemoveGoogleAccount)
         SectionCard(
             title = "资源迁移",
             badge = "换机备份"
@@ -1737,6 +1876,7 @@ private fun SettingsPage(
     forceOpenGlEsEnabled: Boolean,
     onToggleForceOpenGlEs: (Boolean) -> Unit,
     launcherUpdateState: LauncherUpdateState,
+    apkProgress: SmoothProgress,
     onCheckLauncherUpdateClick: () -> Unit,
     onDownloadLauncherUpdateClick: (LauncherUpdateRelease) -> Unit,
     onCancelLauncherUpdateDownloadClick: () -> Unit,
@@ -1749,7 +1889,7 @@ private fun SettingsPage(
         is LauncherUpdateState.UpToDate -> "已是最新"
         is LauncherUpdateState.Available -> "有新版本"
         is LauncherUpdateState.Downloading -> "下载中"
-        is LauncherUpdateState.ReadyToInstall -> "待安装"
+        is LauncherUpdateState.ReadyToInstall -> if (apkProgress.finished) "100% · 待安装" else "校验通过"
         is LauncherUpdateState.Error -> "检查异常"
     }
 
@@ -1888,42 +2028,8 @@ private fun SettingsPage(
                         }
 
                         is LauncherUpdateState.Downloading -> {
-                            val total = launcherUpdateState.totalBytes
-                            val downloaded = launcherUpdateState.downloadedBytes
-                            val progress = if (total > 0L) {
-                                (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f)
-                            } else {
-                                null
-                            }
-                            Text(
-                                text = buildString {
-                                    append(launcherUpdateState.phase)
-                                    if (total > 0 || downloaded > 0) append(" · ${formatMegabytes(downloaded)}")
-                                    if (total > 0L) {
-                                        val pct = ((downloaded * 100L) / total).coerceIn(0L, 100L)
-                                        append(" / ${formatMegabytes(total)} ($pct%)")
-                                    }
-                                },
-                                color = MaterialTheme.colorScheme.onSurface,
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                            if (progress != null) {
-                                val fraction by animateFloatAsState(progress, tween(140), label = "App update")
-                                LinearProgressIndicator(
-                                    progress = { fraction },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(6.dp)
-                                        .clip(RoundedCornerShape(3.dp))
-                                )
-                            } else {
-                                LinearProgressIndicator(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(6.dp)
-                                        .clip(RoundedCornerShape(3.dp))
-                                )
-                            }
+                            val update = launcherUpdateState.progress
+                            LauncherProgressBar(update, apkProgress)
                             MotionOutlinedButton(
                                 onClick = onCancelLauncherUpdateDownloadClick,
                                 shape = ControlShape,
@@ -1934,7 +2040,9 @@ private fun SettingsPage(
                         }
 
                         is LauncherUpdateState.ReadyToInstall -> {
-                            Surface(
+                            if (!apkProgress.finished) {
+                                LauncherProgressBar(TaskProgress("校验通过"), apkProgress)
+                            } else Surface(
                                 shape = CutCornerShape(topEnd = 8.dp, bottomStart = 8.dp),
                                 color = LimbusSuccess.copy(alpha = 0.14f),
                                 border = BorderStroke(1.dp, LimbusSuccess.copy(alpha = 0.45f)),
@@ -2443,9 +2551,69 @@ private fun InfoStrip(text: String) {
 }
 
 @Composable
+private fun LauncherProgressBar(update: TaskProgress, progress: SmoothProgress) {
+    Text(
+        text = buildString {
+            append("${update.stage} · ${progress.percent}%")
+            if (update.total > 0 || update.completed > 0) {
+                append(" · ${formatMegabytes(update.completed)}")
+            }
+            if (update.fraction != null) append(" / ${formatMegabytes(update.total)}")
+        },
+        color = MaterialTheme.colorScheme.onSurface,
+        style = MaterialTheme.typography.bodySmall
+    )
+    LinearProgressIndicator(
+        progress = { progress.value },
+        modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp))
+    )
+}
+
+// First catch up to the start of a new phase, then ease towards its ceiling
+// only when no count is available. A new report interrupts from the visible value.
+private class SmoothProgress {
+    private val plan = ProgressPlan()
+    private val animation = Animatable(0f)
+    val value get() = animation.value
+    val percent by derivedStateOf { (value * 100).toInt().coerceIn(0, 100) }
+    val finished by derivedStateOf { value >= 1f }
+
+    suspend fun finish() {
+        animation.animateTo(1f, tween(200, easing = LinearOutSlowInEasing))
+    }
+
+    suspend fun advance(band: ProgressBand, measured: Float?) {
+        val target = plan.target(band, measured, value)
+        val next = if (measured == null) band.start / 100f else target
+        if (next > value) {
+            val duration = maxOf(170, ((next - value) * 600).toInt())
+            animation.animateTo(next, tween(duration, easing = LinearEasing))
+        }
+        if (target > value) {
+            animation.animateTo(target, tween(12000, easing = LinearOutSlowInEasing))
+        }
+    }
+}
+
+@Composable
+private fun rememberProgress(
+    session: Any?, kind: TaskKind, update: TaskProgress?, complete: Boolean = false
+): SmoothProgress {
+    val progress = remember(session) { SmoothProgress() }
+    val band = update?.band(kind)
+    val measured = update?.fraction
+    LaunchedEffect(progress, band, measured, complete) {
+        if (complete) progress.finish()
+        else if (band != null) progress.advance(band, measured)
+    }
+    return progress
+}
+
+@Composable
 private fun TaskButtonSlot(
     task: ButtonTask?,
     update: TaskProgress,
+    overall: SmoothProgress,
     completionMillis: () -> Float,
     onCancel: (() -> Unit)? = null,
     button: @Composable () -> Unit
@@ -2459,7 +2627,7 @@ private fun TaskButtonSlot(
             }
         }
         if (task != null) {
-            TaskButtonProgress(task, update, completionMillis, onCancel)
+            TaskButtonProgress(task, update, overall, completionMillis, onCancel)
         }
     }
 }
@@ -2468,14 +2636,18 @@ private fun TaskButtonSlot(
 private fun TaskButtonProgress(
     task: ButtonTask,
     update: TaskProgress,
+    overall: SmoothProgress,
     completionMillis: () -> Float,
     onCancel: (() -> Unit)?
 ) {
     val colors = MaterialTheme.colorScheme
-    val fraction = update.fraction
     val running = task.outcome == null
     val success = task.outcome == TaskOutcome.Success
     val motion = task.motion
+    val visibleFraction = {
+        val fill = if (success) motion.fill(completionMillis()) else 0f
+        overall.value + (1f - overall.value) * fill
+    }
     val track = when (task.outcome) {
         TaskOutcome.Failed -> colors.errorContainer
         TaskOutcome.Cancelled -> colors.surfaceVariant
@@ -2491,37 +2663,15 @@ private fun TaskButtonProgress(
             .background(track)
             .semantics {
                 if (running) {
-                    progressBarRangeInfo = fraction?.let { ProgressBarRangeInfo(it, 0f..1f) }
-                        ?: ProgressBarRangeInfo.Indeterminate
+                    progressBarRangeInfo = ProgressBarRangeInfo(overall.value, 0f..1f)
                 }
             },
         contentAlignment = Alignment.Center
     ) {
         if (running || success) {
-            key(if (update.launchStep > 0) "launch" else update.stage) {
-                val value by animateFloatAsState(fraction ?: 0f, tween(140), label = "Button progress")
-                Canvas(Modifier.matchParentSize()) {
-                    val fill = if (success) motion.fill(completionMillis()) else 0f
-                    val width = size.width * (value + (1f - value) * fill)
-                    drawRect(colors.primary, size = size.copy(width = width))
-                }
-            }
-            if (fraction == null || update.launchStep > 0) {
-                val sweep by rememberInfiniteTransition(label = "Task activity").animateFloat(
-                    initialValue = -.35f, targetValue = 1f,
-                    animationSpec = infiniteRepeatable(tween(1450, easing = LinearEasing)),
-                    label = "Highlight"
-                )
-                Canvas(Modifier.matchParentSize()) {
-                    val left = sweep * size.width
-                    val opacity = if (success) 1f - motion.fill(completionMillis()) else 1f
-                    drawRect(
-                        Brush.horizontalGradient(
-                            listOf(Color.Transparent, colors.primary.copy(alpha = .68f * opacity), Color.Transparent),
-                            startX = left, endX = left + size.width * .35f
-                        )
-                    )
-                }
+            Canvas(Modifier.matchParentSize()) {
+                val width = size.width * visibleFraction()
+                drawRect(colors.primary, size = size.copy(width = width))
             }
         }
         val textStyle = if (task.useRestartButton) MaterialTheme.typography.titleSmall
@@ -2541,7 +2691,9 @@ private fun TaskButtonProgress(
                 label = "Task stage"
             ) { stage ->
                 Text(
-                    if (success) task.stageLabel(stage) else task.label(stage),
+                    if (success && motion == CompletionMotion.Full) {
+                        task.stageLabel(stage, (visibleFraction() * 100).toInt())
+                    } else task.label(stage, overall.percent),
                     style = textStyle, color = ink, fontWeight = FontWeight.Bold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center
                 )
@@ -2580,7 +2732,7 @@ private fun TaskButtonProgress(
                     }
                 }
                 Text(
-                    task.label(update),
+                    task.label(update, 100),
                     modifier = Modifier.graphicsLayer { alpha = motion.check(completionMillis()) },
                     style = textStyle, color = colors.onPrimary, fontWeight = FontWeight.Bold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis

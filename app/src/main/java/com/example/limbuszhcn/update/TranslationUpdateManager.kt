@@ -1,5 +1,6 @@
 package com.example.limbuszhcn.update
 
+import com.example.limbuszhcn.ProgressPhase
 import com.example.limbuszhcn.TaskReporter
 
 import android.util.Log
@@ -246,7 +247,7 @@ internal class TranslationPackageDownloader(
         request.destinationDirectory.createDirectories()
         val extension = if (request.url.contains(".zip", ignoreCase = true)) ".zip" else ".7z"
         val finalFile = request.destinationDirectory.resolve("LimbusLocalize_${request.version}$extension")
-        TaskReporter.stage("正在检查本地缓存")
+        TaskReporter.stage(ProgressPhase.Cache)
         if (finalFile.exists() && request.expectedSha256 != null && sha256(finalFile) == request.expectedSha256) {
             return DownloadResult(finalFile, fromCache = true)
         }
@@ -256,7 +257,8 @@ internal class TranslationPackageDownloader(
         repeat(maxAttempts) { attempt ->
             try {
                 tempFile.deleteIfExists()
-                TaskReporter.stage(if (attempt == 0) "正在连接下载源" else "正在重试下载（第 ${attempt + 1} 次）")
+                if (attempt == 0) TaskReporter.stage(ProgressPhase.Connect)
+                else TaskReporter.stage(ProgressPhase.Retry, "正在重试下载（第 ${attempt + 1} 次）")
                 val response = transport.execute(
                     HttpRequest(
                         url = request.url,
@@ -271,7 +273,7 @@ internal class TranslationPackageDownloader(
                 }
 
                 val bytes = copyResponse(response, tempFile)
-                TaskReporter.stage("正在校验下载文件")
+                TaskReporter.stage(ProgressPhase.Verify)
                 if (response.contentLength > 0 && bytes != response.contentLength) {
                     throw DownloadValidationException(
                         "Downloaded size mismatch: expected ${response.contentLength}, actual $bytes"
