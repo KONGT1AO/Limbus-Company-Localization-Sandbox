@@ -161,6 +161,7 @@ class TranslationArchiveExtractor(
                 entries = entries.sortedBy { it.targetPath }
             )
             writeManifest(tempDir.resolve(MANIFEST_FILE), manifest)
+            IncrementalHistory(request.version, "零协会汉化").save(tempDir)
 
             if (finalDir.exists()) {
                 deleteDirectory(finalDir)

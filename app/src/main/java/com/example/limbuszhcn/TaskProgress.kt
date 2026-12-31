@@ -76,6 +76,25 @@ internal object TaskReporter {
         current.get()?.report(ProgressPhase.Download.title, done, total, "B", phase = ProgressPhase.Download)
     }
 
+    /** Map nested archive operations to one continuous interval on the existing button. */
+    fun <T> patchStep(phase: ProgressPhase, index: Int, count: Int, work: () -> T): T {
+        val outer = current.get() ?: return work()
+        val downloading = phase == ProgressPhase.Download
+        val name = (if (downloading) "正在下载增量包" else "正在叠加增量包") + " ${index + 1}/$count"
+        fun report(part: Float) {
+            outer.report(name, index * 1000L + (part * 1000).toLong(), count * 1000L, phase = phase)
+        }
+        report(0f)
+        return observe({ update ->
+            val fraction = update.fraction ?: 0f
+            when {
+                downloading && update.phase == ProgressPhase.Download -> report(fraction * .98f)
+                !downloading && update.phase == ProgressPhase.Extract -> report(fraction * .4f)
+                !downloading && update.phase == ProgressPhase.Merge -> report(.4f + fraction * .6f)
+            }
+        }, work).also { report(1f) }
+    }
+
     internal class Session(
         private val emit: (TaskProgress) -> Unit,
         private val clockMillis: () -> Long = { System.nanoTime() / 1_000_000 }

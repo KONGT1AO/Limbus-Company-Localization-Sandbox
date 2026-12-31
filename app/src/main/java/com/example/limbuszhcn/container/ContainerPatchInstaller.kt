@@ -1,5 +1,8 @@
 package com.example.limbuszhcn.container
 
+import com.example.limbuszhcn.update.IncrementalHistory
+import com.example.limbuszhcn.update.IncrementalCommit
+
 import com.example.limbuszhcn.ProgressPhase
 import com.example.limbuszhcn.TaskReporter
 
@@ -312,7 +315,10 @@ class ContainerPatchInstaller(
             jsonFileCount = manifest.extractedFileCount,
             notice = props.getProperty("notice").orEmpty(),
             sourceLabel = props.getProperty("sourceLabel", "本地汉化包"),
-            customFontName = props.getProperty("customFontName").orEmpty()
+            customFontName = props.getProperty("customFontName").orEmpty(),
+            history = runCatching {
+                IncrementalHistory.read(patchDir, manifest.requestedVersion, props.getProperty("sourceLabel", "零协会汉化"))
+            }.getOrNull()
         )
     }
 
@@ -673,6 +679,7 @@ class ContainerPatchInstaller(
     }
 
     private fun latestPatchDirectory(): Path? {
+        IncrementalCommit.recover(cacheRoot)
         val patchRoot = cacheRoot.resolve("patch-cache")
         if (!patchRoot.isDirectory()) {
             return null
@@ -741,7 +748,8 @@ data class CachedPatchMetadata(
     val notice: String = "",
     val sourceLabel: String = "",
     val customFontName: String = "",
-    val isActive: Boolean = false
+    val isActive: Boolean = false,
+    val history: IncrementalHistory? = null
 )
 
 internal fun hasSufficientJapaneseSources(available: Int, candidate: Int): Boolean =

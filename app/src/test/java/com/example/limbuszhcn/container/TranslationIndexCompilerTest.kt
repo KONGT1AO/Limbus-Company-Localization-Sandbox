@@ -14,6 +14,24 @@ import kotlin.io.path.readText
 /** 验证全文冲突、词典保护、短术语安全边界与索引原子发布。 */
 class TranslationIndexCompilerTest {
     @Test
+    fun skillMetadataIncludesLiteralEllipsesAndIdentityNamesOnlyFromSkillFiles() {
+        val compiler = TranslationIndexCompiler().apply {
+            add(record("jp/JP_Skills_personality-06.json", "1", "name", "下がれ……", "退下……"))
+            add(record("Skills_Enemy.json", "2", "name", "「待て」", "等等..."))
+            add(record("Skills.json", "3", "name", "取", "取"))
+            add(record("Skills.json", "4", "name", "…", "…"))
+            add(record("Skills.json", "5", "desc", "説明", "不是名称"))
+            add(record("SkillsExtra.json", "6", "name", "名前", "其他表"))
+        }
+        val index = compiler.compile("test", "archive")
+        assertEquals(setOf("退下……", "等等...", "取", "…"),
+            index.contextEntries.filterKeys { it.startsWith("@skill-title\u001f") }.values.toSet())
+        assertFalse(index.uniqueEntries.containsKey("取"))
+        assertFalse(index.uniqueEntries.containsKey("…"))
+        assertEquals("退下……", index.uniqueEntries["下がれ……"])
+    }
+
+    @Test
     fun mirrorThemeMetadataProtectsOnlyTranslatedNamesWithoutSourceCollisions() {
         val compiler = TranslationIndexCompiler().apply {
             add(record("jp/JP_MirrorDungeonTheme-1.json", "1127", "name", "深夜清掃 BokGak", "深夜清扫 复刻"))

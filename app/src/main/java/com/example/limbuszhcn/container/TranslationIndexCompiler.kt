@@ -74,6 +74,7 @@ internal data class CompiledTranslationIndex(
  */
 internal class TranslationIndexCompiler {
     private val records = mutableListOf<TranslationIndexRecord>()
+    private val skillTitles = sortedSetOf<String>()
     /** 记录非词典同形配对（`source == translation`）的去重投票来源，防止少数派异译劫持中日同形词。 */
     private val identityVotes = linkedMapOf<String, MutableSet<IdentityVoteKey>>()
 
@@ -130,6 +131,10 @@ internal class TranslationIndexCompiler {
             TranslationTextPolicy.isUntranslatedHangulLeak(record.source, record.translation)
         ) {
             return
+        }
+        // Collect before identity voting. Even an unchanged "…" can be a complete title.
+        if (record.field == "name" && SKILL_FILE.matches(normalizedResourceFileName(record.path))) {
+            skillTitles += record.translation.trim()
         }
         if (record.source == record.translation && !isCanonicalTerm(record)) {
             identityVotes.getOrPut(record.source) { linkedSetOf() } += IdentityVoteKey(
@@ -224,6 +229,8 @@ internal class TranslationIndexCompiler {
             }
         }
         val bySource = effectiveRecords.groupBy(TranslationIndexRecord::source)
+        // Native code consumes these before building any ordinary lookup tables.
+        skillTitles.forEach { title -> context["@skill-title\u001f$title"] = title }
         // Reserved metadata, never an object ID. Keep the table provenance lost by
         // ordinary context keys. A translated title that is itself an original
         // in another record must still go through normal source lookup.
@@ -353,6 +360,7 @@ internal class TranslationIndexCompiler {
             )
                 .forEach(::updateDigest)
         }
+        skillTitles.forEach { updateDigest("skill-title:$it") }
         identityVotes.toSortedMap().forEach { (source, votes) ->
             if (source in bySource) {
                 updateDigest("identity:$source:${votes.size}")
@@ -660,6 +668,7 @@ internal class TranslationIndexCompiler {
     }
 
     private val MIRROR_THEME_FILE = Regex("""mirrordungeontheme(?:-\d+)?\.json""")
+    private val SKILL_FILE = Regex("""skills(?:[_-].+)?\.json""")
 
     private fun normalizedResourceFileName(path: String): String =
         path.replace('\\', '/')
@@ -1034,7 +1043,7 @@ internal class TranslationIndexStore(private val root: Path) {
         /**
          * 索引布局或选择策略变化时递增，启动前可据此强制重建旧缓存。
          */
-        internal const val COMPILER_VERSION = "mirror-theme-guard-v8"
+        internal const val COMPILER_VERSION = "skill-titles-v9"
         private val INDEX_MAGIC = byteArrayOf('L'.code.toByte(), 'Z'.code.toByte(), 'T'.code.toByte(), 'I'.code.toByte(), '1'.code.toByte(), 0)
     }
 }

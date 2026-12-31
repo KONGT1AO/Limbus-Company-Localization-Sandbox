@@ -57,7 +57,9 @@ data class GitHubPackReleaseInfo(
 sealed class IncrementalPatchUiState {
     data object Idle : IncrementalPatchUiState()
     data object Checking : IncrementalPatchUiState()
-    data class Available(val release: GitHubPackReleaseInfo) : IncrementalPatchUiState()
+    data class Available(val catalog: IncrementalCatalog) : IncrementalPatchUiState() {
+        val release get() = catalog.latest
+    }
     data class Error(
         val message: String,
         val lastRelease: GitHubPackReleaseInfo? = null
@@ -74,6 +76,119 @@ sealed class IncrementalPatchUiState {
 internal class MultiSourceGitHubClient(
     private val transport: MultiSourceHttpTransport = DefaultMultiSourceHttpTransport()
 ) {
+    /** A latest-only or partially parsed page cannot prove that all intervening patches were found. */
+    fun fetchIncrementalCatalog(previouslySeen: Set<String> = emptySet()): IncrementalCatalog {
+        val repo = parseRepoRef(TranslationSourceStore.MEOWPHISTO_RELEASES_URL)
+        val patches = sortedMapOf<Long, GitHubPackReleaseInfo>()
+        val expected = previouslySeen.toMutableSet()
+        val fullSizes = mutableMapOf<Long, Long>()
+        val seen = mutableSetOf<String>()
+        var page = 1
+        while (true) {
+            val response = try {
+                transport.execute(MultiSourceHttpRequest(
+                url = repo.apiUrl.substringBefore('?') + "?per_page=30&page=$page",
+                headers = mapOf("Accept" to "application/vnd.github+json", "User-Agent" to USER_AGENT),
+                allowRedirect = { _, _ -> false }, readTimeoutMillis = 25_000
+                ))
+            } catch (_: IOException) {
+                null
+            }
+            val htmlFallback = response == null || response.statusCode in listOf(403, 429)
+            val releases = if (htmlFallback) {
+                response?.body?.close()
+                // Never mix a partial API page with a differently paginated snapshot.
+                seen.clear()
+                patches.clear()
+                fullSizes.clear()
+                publicIncrementalHistory(repo)
+            } else if (response != null && response.statusCode == 200) {
+                JSONArray(response.bodyText())
+            } else {
+                checkNotNull(response)
+                response.body.close()
+                throw TranslationHttpException("无法核实完整补丁历史（HTTP ${response.statusCode}），请稍后刷新")
+            }
+            for (i in 0 until releases.length()) {
+                val obj = releases.getJSONObject(i)
+                if (obj.optBoolean("draft") || obj.optBoolean("prerelease")) continue
+                val tag = obj.getString("tag_name")
+                if (!seen.add(tag)) throw TranslationProtocolException("发布列表有变动，请刷新后再试")
+                val assets = obj.getJSONArray("assets")
+                val mode = GitHubPackAssetMode.INCREMENTAL_PATCH
+                val hasPatch = (0 until assets.length()).any { matchesAssetMode(assets.getJSONObject(it).getString("name"), mode) }
+                val announced = obj.optString("name").let {
+                    it.contains("Patch", ignoreCase = true) || it.contains("增量")
+                }
+                if (!hasPatch && !announced) continue // 纯全量发布不占一个补丁版本
+                val version = normalizeVersionFromTag(tag)
+                val stamp = patchStamp(version) ?: throw TranslationProtocolException("无法判断补丁日期：$tag")
+                expected += version
+                if (!hasPatch) continue
+                val release = parseApiReleases(repo, obj.toString(), mode)
+                if (patches.put(stamp, release) != null) throw TranslationProtocolException("补丁版本重复：$tag")
+                pickAssetFromJsonArray(repo, tag, assets, GitHubPackAssetMode.FULL)?.sizeBytes?.let {
+                    fullSizes[stamp] = it
+                }
+            }
+            if (htmlFallback || releases.length() < 30) break
+            page++
+        }
+        if (patches.isEmpty()) throw TranslationProtocolException("未找到可用增量，请检查全量汉化包")
+        val missing = expected.filterTo(mutableSetOf()) { patchStamp(it) !in patches.keys }
+        return IncrementalCatalog(patches.values.toList(), missing, fullSizes[patches.lastKey()])
+    }
+
+    private fun publicIncrementalHistory(repo: ParsedGitHubRepoRef): JSONArray {
+        fun read(url: String): String {
+            val res = transport.execute(MultiSourceHttpRequest(url,
+                headers = mapOf("Accept" to "text/html", "Accept-Language" to "en-US", "User-Agent" to USER_AGENT),
+                allowRedirect = { _, _ -> false }, readTimeoutMillis = 25_000))
+            if (res.statusCode != 200) {
+                res.body.close()
+                throw TranslationHttpException("无法核实历史附件，请稍后刷新")
+            }
+            return res.bodyText()
+        }
+        val result = JSONArray()
+        var url = repo.pageUrl
+        val visited = mutableSetOf<String>()
+        while (visited.add(url)) {
+            val html = read(url)
+            val sections = html.split("<section id=\"release-").drop(1)
+            if (sections.isEmpty() || extractExpandedAssetsFragments(html, repo).size != sections.size) {
+                throw TranslationProtocolException("无法核实完整发布列表，请稍后刷新")
+            }
+            for (section in sections) {
+                val block = section.substringBefore("</section>")
+                if (Regex(""">\s*(Pre-release|Draft)\s*<""", RegexOption.IGNORE_CASE).containsMatchIn(block)) continue
+                val (tag, link) = extractExpandedAssetsFragments(block, repo).single()
+                val title = block.substringAfter("<h2 ", "").substringAfter('>').substringBefore("</h2>")
+                val assets = JSONArray()
+                val body = read(link)
+                for (mode in GitHubPackAssetMode.entries) {
+                    for (asset in parseExpandedAssetsHtml(body, repo, tag, mode)) {
+                        assets.put(JSONObject().put("name", asset.name).put("browser_download_url", asset.url)
+                            .put("digest", asset.sha256?.let { "sha256:$it" }))
+                    }
+                }
+                if (assets.length() == 0) throw TranslationProtocolException("无法核实 $tag 的历史附件，请稍后刷新")
+                result.put(JSONObject().put("tag_name", tag).put("name", title).put("assets", assets))
+            }
+            val next = Regex("""<a\b[^>]*(?:rel="next"|class="[^"]*next_page)[^>]*>""").find(html)
+            if (next == null) {
+                if (sections.size >= 10 && !html.contains("next_page disabled")) break
+                return result
+            }
+            val href = Regex("""href="([^"]+)"""").find(next.value)?.groupValues?.get(1) ?: break
+            val nextUrl = URI(url).resolve(href.replace("&amp;", "&"))
+            if (nextUrl.toASCIIString().substringBefore('?') != repo.pageUrl ||
+                !nextUrl.rawQuery.orEmpty().matches(Regex("""(?:after|page)=[a-zA-Z0-9_.-]+"""))) break
+            url = nextUrl.toASCIIString()
+        }
+        throw TranslationProtocolException("无法确认历史分页完整，请稍后刷新")
+    }
+
     /**
      * 检查目标仓库中匹配指定模式（全量或 `_Patch_` 增量）的最新一条正式 Release。
      */
@@ -221,7 +336,13 @@ internal class MultiSourceGitHubClient(
             val assetsArray = releaseObj.optJSONArray("assets") ?: continue
             val picked = pickAssetFromJsonArray(repo, tag, assetsArray, mode) ?: continue
             val name = releaseObj.optString("name").trim().ifEmpty { tag }
-            val body = formatReleaseNotesForDisplay(releaseObj.optString("body"))
+            val rawBody = releaseObj.optString("body")
+            val body = if (mode == GitHubPackAssetMode.INCREMENTAL_PATCH) {
+                IncrementalReleaseNotes.extract(rawBody).takeIf { it.isNotEmpty() }
+                    ?.let { formatReleaseNotesForDisplay(it) }.orEmpty()
+            } else {
+                formatReleaseNotesForDisplay(rawBody)
+            }
             val publishedAt = releaseObj.optString("published_at").trim()
             return GitHubPackReleaseInfo(
                 owner = repo.owner,

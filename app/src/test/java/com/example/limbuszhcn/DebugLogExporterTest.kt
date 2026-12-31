@@ -28,6 +28,61 @@ class DebugLogExporterTest {
     }
 
     @Test
+    fun extractionTraceIsOptionalRedactedAndOrderedAfterTheExistingVoiceTrace() {
+        val dir = java.nio.file.Files.createTempDirectory("extract-trace").toFile()
+        val voice = File(dir, "voice364.log")
+        val previous = File(dir, "extract366.previous.log")
+        val current = File(dir, "extract366.log")
+        val unrelated = File(dir, "extract366.tmp")
+        try {
+            val logs = linkedMapOf<String, String>()
+            voice.writeText("[Voice365] panel")
+            current.writeText("[Extract368] input id=get_10816_1 token=sensitive\n" +
+                "[Extract369] face uptie create gain=1.721 read=1 face=(1.000,1.000,1.000,1.000)\n" +
+                "[Extract369] final id=gacksung_10817_1 uptie special=0 glow=0\n")
+            unrelated.writeText("not a trace")
+            exportNativeTraces(dir) { name, value -> logs[name] = value }
+            assertEquals(listOf(voice.name, current.name), logs.keys.toList())
+            assertFalse(logs.getValue(current.name).contains("sensitive"))
+            assertTrue(logs.getValue(current.name).contains("get_10816_1"))
+            assertTrue(logs.getValue(current.name).contains("gacksung_10817_1"))
+            assertTrue(logs.getValue(current.name).contains("[Extract369] face uptie create"))
+            logs.clear()
+            previous.writeText("ok\n".repeat(350000) + "[Extract366] clear")
+            exportNativeTraces(dir) { name, value -> logs[name] = value }
+            assertEquals(listOf(voice.name, previous.name, current.name), logs.keys.toList())
+            assertTrue(logs.getValue(previous.name).endsWith("[Extract366] clear"))
+            assertTrue(logs.getValue(previous.name).toByteArray().size <= 1024 * 1024)
+        } finally {
+            listOf(voice, previous, current, unrelated, dir).forEach { it.delete() }
+        }
+    }
+
+    @Test
+    fun voiceTraceExportKeepsOnlyBoundedRedactedLogsAndSkipsMissingFiles() {
+        val dir = java.nio.file.Files.createTempDirectory("voice-trace").toFile()
+        val previous = File(dir, "voice364.previous.log")
+        val current = File(dir, "voice364.log")
+        val unrelated = File(dir, "voice364.extra.log")
+        try {
+            val logs = linkedMapOf<String, String>()
+            unrelated.writeText("not a trace")
+            current.writeText("[Voice364] stage=popup token=sensitive\n")
+            exportNativeTraces(dir) { key, value -> logs[key] = value }
+            assertEquals(listOf(current.name), logs.keys.toList())
+            assertFalse(logs.getValue(current.name).contains("sensitive"))
+            logs.clear()
+            previous.writeText("ok\n".repeat(350000) + "\n[Voice364] input")
+            exportNativeTraces(dir) { key, value -> logs[key] = value }
+            assertEquals(listOf(previous.name, current.name), logs.keys.toList())
+            assertTrue(logs.getValue(previous.name).endsWith("[Voice364] input"))
+            assertTrue(logs.getValue(previous.name).toByteArray().size <= 1024 * 1024)
+        } finally {
+            listOf(previous, current, unrelated, dir).forEach { it.delete() }
+        }
+    }
+
+    @Test
     fun exportsOnlyEgoTracePairInOrderWithBoundedRedactedTail() {
         val dir = java.nio.file.Files.createTempDirectory("ego-trace").toFile()
         val previous = File(dir, "ego337.previous.log")

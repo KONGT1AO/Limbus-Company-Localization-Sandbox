@@ -463,6 +463,8 @@ internal class DebugLogExporter(private val context: Context) {
 
             内容：可复制的 Issue 模板、设备兼容信息、应用内滚动日志、本应用 UID 的近期日志、独立 crash buffer、历史进程退出原因，以及脱敏的 ANR 文本或原生 tombstone protobuf。
             战斗状态字体记录在 persistent/font353.log，轮转前一份为 persistent/font353.previous.log，仅在有记录时附带。
+            战斗结算及玻璃窗台词亮度记录在 persistent/voice364.log，轮转前一份为 persistent/voice364.previous.log，仅在有记录时附带。
+            人格获得、回放及突破动画的字幕时序与材质记录在 persistent/extract366.log，轮转前一份为 persistent/extract366.previous.log，仅在有记录时附带。
             不包含：游戏资源、存档、PlayerPrefs、汉化渠道地址、Token 或账号配置。
             文本已经过自动脱敏，但公开上传前仍建议自行检查内容。
             提示：仍在运行的卡死进程可能尚无历史退出记录；trace 是否保留由 Android 决定，缺失原因见 process-exits.txt。
@@ -492,7 +494,9 @@ private fun InputStream.readBounded(limit: Int): ByteArray {
 }
 
 internal fun exportNativeTraces(directory: File, write: (String, String) -> Unit) {
-    for (name in listOf("ego337.previous.log", "ego337.log", "font353.previous.log", "font353.log")) {
+    for (name in listOf("ego337.previous.log", "ego337.log", "font353.previous.log", "font353.log",
+                        "voice364.previous.log", "voice364.log",
+                        "extract366.previous.log", "extract366.log")) {
         val file = File(directory, name)
         if (file.isFile) write(name, readOptionalDiagnosticFile(file, 1024 * 1024))
     }

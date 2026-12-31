@@ -95,6 +95,8 @@ import com.example.limbuszhcn.ui.ReleaseNotesMarkdownBox
 import com.example.limbuszhcn.ui.theme.LimbusSuccess
 import com.example.limbuszhcn.update.GitHubPackReleaseInfo
 import com.example.limbuszhcn.update.IncrementalPatchUiState
+import com.example.limbuszhcn.update.IncrementalReleaseNotes
+import com.example.limbuszhcn.update.IncrementalPlan
 import com.example.limbuszhcn.update.LauncherUpdateRelease
 import com.example.limbuszhcn.update.LauncherUpdateState
 import com.example.limbuszhcn.update.TranslationSource
@@ -1188,6 +1190,11 @@ private fun TranslationPage(
                     }
                 }
 
+                val plan = remember(incrementalPatchState, cachedMeta) {
+                    (incrementalPatchState as? IncrementalPatchUiState.Available)?.catalog?.let { catalog ->
+                        cachedMeta?.history?.let { catalog.plan(it, cachedMeta.version) }
+                    }
+                }
                 val patchBadge = when (incrementalPatchState) {
                     is IncrementalPatchUiState.Checking -> "检查中"
                     is IncrementalPatchUiState.Available -> incrementalPatchState.release.tagName
@@ -1198,15 +1205,13 @@ private fun TranslationPage(
                     title = "增量汉化更新",
                     badge = patchBadge
                 ) {
-                    Text(
-                        text = "仅覆盖 MEOWPHISTO 最新增量补丁内变动的 JSON 与版本信息，保留原底包其余文件与字体；后续导入任何全量包仍可完整覆盖。",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodySmall
-                    )
+                    if (cachedMeta != null && cachedMeta.history == null) {
+                        InfoStrip("增量记录不可读，请重新导入全量包。")
+                    }
                     when (incrementalPatchState) {
                         is IncrementalPatchUiState.Idle -> {
                             Text(
-                                text = "尚未拉取最新增量补丁信息，点击下方「刷新检查」查看最新 Release 说明。",
+                                text = "点击「刷新」检查增量更新。",
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 style = MaterialTheme.typography.bodySmall
                             )
@@ -1230,7 +1235,7 @@ private fun TranslationPage(
                         }
 
                         is IncrementalPatchUiState.Available -> {
-                            IncrementalReleaseBox(release = incrementalPatchState.release)
+                            IncrementalReleaseBox(release = incrementalPatchState.release, plan = plan)
                         }
 
                         is IncrementalPatchUiState.Error -> {
@@ -1247,7 +1252,7 @@ private fun TranslationPage(
                         else -> null
                     }
                     if (!hasBasePack) {
-                        InfoStrip("尚未检测到全量汉化底包，请先通过上方在线源或本地导入全量汉化后再叠加增量补丁。")
+                        InfoStrip("请先导入全量汉化底包。")
                     }
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1259,8 +1264,7 @@ private fun TranslationPage(
                                     onApplyIncrementalPatchClick(activeRelease)
                                 }
                             },
-                            enabled = !busy && hasBasePack && activeRelease != null &&
-                                incrementalPatchState !is IncrementalPatchUiState.Checking,
+                            enabled = !busy && hasBasePack && plan?.canApply == true,
                             shape = ControlShape,
                             modifier = Modifier.weight(1f)
                         ) {
@@ -1341,7 +1345,10 @@ private fun TranslationPage(
 }
 
 @Composable
-private fun IncrementalReleaseBox(release: GitHubPackReleaseInfo) {
+private fun IncrementalReleaseBox(release: GitHubPackReleaseInfo, plan: IncrementalPlan? = null) {
+    val notes = remember(release, plan) {
+        IncrementalReleaseNotes.forCard(release, plan?.pending.orEmpty())
+    }
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -1365,13 +1372,13 @@ private fun IncrementalReleaseBox(release: GitHubPackReleaseInfo) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = release.releaseName,
+                        text = plan?.description ?: "最新增量",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.weight(1f)
                     )
-                    release.sizeBytes?.let { bytes ->
+                    if (plan == null) release.sizeBytes?.let { bytes ->
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = formatPatchSize(bytes),
@@ -1381,17 +1388,9 @@ private fun IncrementalReleaseBox(release: GitHubPackReleaseInfo) {
                         )
                     }
                 }
-                Text(
-                    text = "文件：${release.assetName}",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
             }
         }
-        ReleaseNotesMarkdownBox(markdown = release.releaseNotes)
+        if (notes.isNotBlank()) ReleaseNotesMarkdownBox(markdown = notes)
     }
 }
 

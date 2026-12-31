@@ -253,8 +253,9 @@ class GeminiLangPackImporter(
             } else {
                 extractZipToDirectory(archiveFile, stagingRoot)
             }
-            return applyIncrementalPatchDirectory(
-                sourceDir = stagingRoot,
+            return mergeStrippedIncrementalFiles(
+                strippedFiles = collectStrippedFiles(stagingRoot),
+                archiveHash = sha256(archiveFile.toPath()),
                 basePatchDir = basePatchDir,
                 fallbackVersion = fallbackVersion,
                 fallbackNotice = fallbackNotice,
@@ -478,6 +479,7 @@ class GeminiLangPackImporter(
                     strippedFiles = strippedFiles,
                     basePatchDir = activeBaseDir,
                     fallbackVersion = extractVersionHintFromName(nameHint),
+                    archiveHash = overrideArchiveSha256,
                     fallbackNotice = null,
                     sourceLabel = "$sourceLabel（增量叠加）"
                 )
@@ -590,11 +592,15 @@ class GeminiLangPackImporter(
             tempPatchDir.resolve(ContainerPatchInstaller.LOCAL_PACK_META_FILE).outputStream().use { out ->
                 metaProps.store(out, "Limbus local pack metadata")
             }
+            // The fallback yyyyMMddHH cache name is the import time, not the pack's release date.
+            IncrementalHistory(parsedVersionStr ?: extractVersionHintFromName(nameHint).orEmpty(), sourceLabel)
+                .save(tempPatchDir)
 
             if (finalPatchDir.exists()) {
                 deleteQuietly(finalPatchDir)
             }
             Files.move(tempPatchDir, finalPatchDir, StandardCopyOption.REPLACE_EXISTING)
+            Files.write(cacheRoot.resolve(PINNED_PATCH_FILE), effectiveVersion.toByteArray())
 
             val extraction = ExtractionResult(outputDirectory = finalPatchDir, manifest = manifest)
             return LocalImportResult(
@@ -678,6 +684,7 @@ class GeminiLangPackImporter(
     }
 
     private fun resolveActiveBasePatchDirectory(): Path? {
+        IncrementalCommit.recover(cacheRoot)
         if (!patchCacheRoot.isDirectory()) return null
         val pinFile = cacheRoot.resolve(PINNED_PATCH_FILE)
         if (pinFile.isRegularFile()) {
@@ -721,13 +728,31 @@ class GeminiLangPackImporter(
         basePatchDir: Path,
         fallbackVersion: String?,
         fallbackNotice: String?,
-        sourceLabel: String
+        sourceLabel: String,
+        archiveHash: String? = null
+    ): LocalImportResult = stagedMerge(basePatchDir) { staged ->
+        mergeOne(strippedFiles, staged, fallbackVersion, fallbackNotice, sourceLabel, archiveHash)
+    }
+
+    private fun mergeOne(
+        strippedFiles: Map<String, Path>,
+        basePatchDir: Path,
+        fallbackVersion: String?,
+        fallbackNotice: String?,
+        sourceLabel: String,
+        archiveHash: String?,
+        previous: PatchManifest? = null,
+        last: Boolean = true
     ): LocalImportResult {
         val baseManifestFile = basePatchDir.resolve(TranslationArchiveExtractor.MANIFEST_FILE)
-        val baseManifest = PatchManifest.fromJson(
+        val baseManifest = previous ?: PatchManifest.fromJson(
             String(Files.readAllBytes(baseManifestFile), Charsets.UTF_8)
         )
+        require(baseManifest.entries.isNotEmpty() && baseManifest.entries.size == baseManifest.extractedFileCount) {
+            "当前底包清单不完整，请重新导入全量包"
+        }
         val oldVersion = baseManifest.requestedVersion
+        val history = readHistory(basePatchDir, oldVersion)
 
         val existingMetaFile = basePatchDir.resolve(ContainerPatchInstaller.LOCAL_PACK_META_FILE)
         val existingMeta = Properties().apply {
@@ -823,12 +848,13 @@ class GeminiLangPackImporter(
         }
 
         TaskReporter.stage(ProgressPhase.PatchManifest)
-        val sortedEntries = entryMap.values.sortedBy { it.targetPath }
-        val combinedDigest = MessageDigest.getInstance("SHA-256")
-        sortedEntries.forEach { entry ->
-            combinedDigest.update("${entry.targetPath}:${entry.sha256}\n".toByteArray(Charsets.UTF_8))
+        val sortedEntries = if (last) entryMap.values.sortedBy { it.targetPath } else entryMap.values.toList()
+        val newArchiveSha = if (!last) "" else MessageDigest.getInstance("SHA-256").run {
+            sortedEntries.forEach { entry ->
+                update("${entry.targetPath}:${entry.sha256}\n".toByteArray(Charsets.UTF_8))
+            }
+            digest().joinToString("") { "%02x".format(it) }
         }
-        val newArchiveSha = combinedDigest.digest().joinToString("") { "%02x".format(it) }
 
         val updatedManifest = PatchManifest(
             requestedVersion = effectiveVersion,
@@ -838,9 +864,7 @@ class GeminiLangPackImporter(
             extractedFileCount = sortedEntries.size,
             entries = sortedEntries
         )
-        val tmpManifest = baseManifestFile.resolveSibling("manifest.json.tmp")
-        Files.write(tmpManifest, updatedManifest.toJson().toByteArray(Charsets.UTF_8))
-        Files.move(tmpManifest, baseManifestFile, StandardCopyOption.REPLACE_EXISTING)
+        if (last) Files.write(baseManifestFile, updatedManifest.toJson().toByteArray(Charsets.UTF_8))
 
         val updatedMeta = Properties().apply {
             setProperty("version", effectiveVersion)
@@ -854,22 +878,18 @@ class GeminiLangPackImporter(
         }
         Files.move(tmpMeta, existingMetaFile, StandardCopyOption.REPLACE_EXISTING)
 
-        // 若版本号步进且与原目录名不同，同步原子重命名目录并更新 pinned_patch.name，确保切包/删包一致
-        var finalDir = basePatchDir
-        val desiredDir = patchCacheRoot.resolve(effectiveVersion)
-        if (desiredDir.toAbsolutePath().normalize() != basePatchDir.toAbsolutePath().normalize()) {
-            if (desiredDir.exists()) {
-                deleteQuietly(desiredDir)
-            }
-            Files.move(basePatchDir, desiredDir, StandardCopyOption.REPLACE_EXISTING)
-            finalDir = desiredDir
+        val digest = archiveHash ?: MessageDigest.getInstance("SHA-256").run {
+            strippedFiles.toSortedMap().forEach { (name, file) -> update("$name:${sha256(file)}\n".toByteArray()) }
+            digest().joinToString("") { "%02x".format(it) }
         }
-        runCatching {
-            Files.write(cacheRoot.resolve(PINNED_PATCH_FILE), effectiveVersion.toByteArray(Charsets.UTF_8))
-        }
+        val stamp = patchStamp(effectiveVersion)
+        val existing = history.applied.filterNot { it.version == effectiveVersion }
+        // A manual out-of-order import invalidates subsequent overlays even if their hashes match.
+        val retained = if (stamp == null) emptyList() else existing.filter { (patchStamp(it.version) ?: 0) < stamp }
+        history.copy(applied = retained + AppliedPatch(effectiveVersion, digest, sourceLabel)).save(basePatchDir)
 
         return LocalImportResult(
-            extraction = ExtractionResult(outputDirectory = finalDir, manifest = updatedManifest),
+            extraction = ExtractionResult(outputDirectory = basePatchDir, manifest = updatedManifest),
             version = effectiveVersion,
             notice = effectiveNotice,
             customFontInstalled = false,
@@ -879,6 +899,107 @@ class GeminiLangPackImporter(
             mergedJsonCount = mergedCount,
             previousVersion = oldVersion
         )
+    }
+
+    private fun readHistory(dir: Path, version: String): IncrementalHistory {
+        val meta = dir.resolve(ContainerPatchInstaller.LOCAL_PACK_META_FILE)
+        val props = Properties()
+        if (meta.isRegularFile()) meta.inputStream().use(props::load)
+        return IncrementalHistory.read(dir, version, props.getProperty("sourceLabel", "零协会汉化"))
+    }
+
+    internal fun catchUp(
+        base: Path,
+        catalog: IncrementalCatalog,
+        client: MultiSourceGitHubClient
+    ): LocalImportResult {
+        val original = PatchManifest.fromJson(String(Files.readAllBytes(base.resolve("manifest.json")), Charsets.UTF_8))
+        val plan = catalog.plan(readHistory(base, original.requestedVersion), original.requestedVersion)
+        require(plan.canApply) { plan.description }
+        val target = patchCacheRoot.resolve(catalog.latest.normalizedVersion)
+        require(base == target || !target.exists()) { "已缓存同版本的其他底包，请先在汉化包管理中切换或移除该包" }
+        val count = plan.pending.size
+        val downloads = cacheRoot.resolve("incremental-downloads")
+        val files = plan.pending.mapIndexed { index, release ->
+            TaskReporter.patchStep(ProgressPhase.Download, index, count) {
+                val file = client.downloadAsset(release, downloads.resolve(release.normalizedVersion)).file
+                val digest = sha256(file)
+                require(release.sha256 == null || digest == release.sha256) { "增量包摘要校验失败" }
+                require(release.sizeBytes == null || Files.size(file) == release.sizeBytes) { "增量包大小不符" }
+                file.toFile() to digest
+            }
+        }
+        TaskReporter.stage(ProgressPhase.Verify)
+        return stagedMerge(base) { staged ->
+            var total = 0
+            var result: LocalImportResult? = null
+            val unpack = cacheRoot.resolve("incremental-unpack")
+            try {
+                plan.pending.forEachIndexed { index, release ->
+                    val (file, digest) = files[index]
+                    val merged = TaskReporter.patchStep(ProgressPhase.Merge, index, count) {
+                        resetDirectory(unpack)
+                        if (isSevenZArchive(file, release.assetName)) extractSevenZToDirectory(file, unpack)
+                        else extractZipToDirectory(file, unpack)
+                        val entries = collectStrippedFiles(unpack)
+                        val info = entries.entries.firstOrNull { it.key.equals("Info/version.json", true) }
+                        if (info != null) {
+                            val version = parseVersionJsonFile(info.value)?.versionString
+                            require(version == release.normalizedVersion) { "增量包内版本与 ${release.tagName} 不符，请重新检查" }
+                        }
+                        mergeOne(entries, staged, release.normalizedVersion, null,
+                            "MEOWPHISTO 增量补丁 (${release.tagName})", digest,
+                            previous = result?.extraction?.manifest ?: original, last = index == count - 1)
+                    }
+                    total += merged.mergedJsonCount
+                    result = merged
+                }
+            } finally {
+                deleteQuietly(unpack)
+            }
+            checkNotNull(result).copy(previousVersion = original.requestedVersion, mergedJsonCount = total)
+        }
+    }
+
+    private fun stagedMerge(base: Path, work: (Path) -> LocalImportResult): LocalImportResult {
+        IncrementalCommit.recover(cacheRoot)
+        require(base.parent == patchCacheRoot && base.resolve("manifest.json").isRegularFile()) {
+            "请选择已导入的全量汉化底包"
+        }
+        val staged = cacheRoot.resolve("incremental-staging")
+        resetDirectory(staged)
+        try {
+            // JSON files are only ever replaced by rename. Link the unchanged data when supported,
+            // but always copy writable metadata so an aborted batch cannot affect the live pack.
+            var linkSupported = true
+            Files.walk(base).use { paths ->
+                paths.forEach { src ->
+                    val dst = staged.resolve(base.relativize(src))
+                    if (src.isDirectory()) {
+                        dst.createDirectories()
+                    } else {
+                        if (linkSupported && src.startsWith(base.resolve("files"))) {
+                            if (runCatching { Files.createLink(dst, src) }.isSuccess) return@forEach
+                            linkSupported = false
+                        }
+                        Files.copy(src, dst)
+                    }
+                }
+            }
+            val result = work(staged)
+            val manifest = result.extraction.manifest
+            manifest.entries.forEachIndexed { index, entry ->
+                TaskReporter.files(ProgressPhase.PatchManifest, index, manifest.entries.size)
+                val file = staged.resolve(entry.cachePath).normalize()
+                require(file.startsWith(staged) && file.isRegularFile() && Files.size(file) == entry.size &&
+                    sha256(file) == entry.sha256) { "汉化文件校验失败：${entry.targetPath}，请重新导入全量包" }
+            }
+            TaskReporter.files(ProgressPhase.PatchManifest, manifest.entries.size, manifest.entries.size)
+            val dest = IncrementalCommit.publish(cacheRoot, base, staged, result.version)
+            return result.copy(extraction = ExtractionResult(dest, manifest))
+        } finally {
+            deleteQuietly(staged)
+        }
     }
 
     private fun hasAnyCachedPatch(): Boolean {
@@ -1090,7 +1211,7 @@ class GeminiLangPackImporter(
     }
 
     private fun sanitizeVersionSegment(raw: String): String =
-        raw.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(64).ifBlank { "local" }
+        raw.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(64).takeUnless { it.isBlank() || it == "." || it == ".." } ?: "local"
 
     private fun copyBounded(
         input: InputStream,
@@ -1130,7 +1251,13 @@ class GeminiLangPackImporter(
                 digest.update(buf, 0, r)
             }
         }
-        return digest.digest().joinToString("") { "%02x".format(it) }
+        val hex = "0123456789abcdef"
+        return buildString(64) {
+            for (byte in digest.digest()) {
+                append(hex[(byte.toInt() and 255) ushr 4])
+                append(hex[byte.toInt() and 15])
+            }
+        }
     }
 
     private fun resetDirectory(path: Path) {

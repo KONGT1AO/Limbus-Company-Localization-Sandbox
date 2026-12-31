@@ -29,17 +29,19 @@ struct Writer {
 
 static Writer ego("Ego337", "ego337.log", "ego337.previous.log");
 static Writer status("Font353", "font353.log", "font353.previous.log");
+static Writer voice("Voice365", "voice364.log", "voice364.previous.log");
+static Writer extract("Extract366", "extract366.log", "extract366.previous.log");
 
 inline void configure(const char *pointer) {
     const std::string path(pointer);
     const std::string suffix = "/files/translation-cache/translation-index/active-index.path";
     if (path.size() <= suffix.size() ||
         path.compare(path.size() - suffix.size(), suffix.size(), suffix) != 0) {
-        LT_LOGW("[Ego337/Font353] unrecognized host files path");
+        LT_LOGW("[Ego337/Font353/Voice365/Extract366] unrecognized host files path");
         return;
     }
     const auto directory = path.substr(0, path.size() - suffix.size()) + "/no_backup/diagnostics";
-    for (Writer *writer : {&ego, &status}) {
+    for (Writer *writer : {&ego, &status, &voice, &extract}) {
         pthread_mutex_lock(&writer->lock);
         writer->directory = directory;
         pthread_mutex_unlock(&writer->lock);

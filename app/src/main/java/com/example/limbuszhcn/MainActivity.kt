@@ -343,8 +343,13 @@ class MainActivity : ComponentActivity() {
                 currentVersionCode = BuildConfig.VERSION_CODE.toLong(),
                 acknowledgedUpdateKey = acknowledgedUpdateKey
             )
-            val currentLocalTranslationVersion = lastInstall?.version ?: cachedMeta?.version
+            val currentLocalTranslationVersion = cachedMeta?.version ?: lastInstall?.version
             val hasBaseTranslationPack = cachedMeta != null || lastInstall != null
+            val pendingPlan = remember(incrementalPatchState, cachedMeta) {
+                (incrementalPatchState as? IncrementalPatchUiState.Available)?.catalog?.let { catalog ->
+                    cachedMeta?.let { meta -> meta.history?.let { catalog.plan(it, meta.version) } }
+                }
+            }
             val pendingTranslationReminderKeys = TranslationSourceUpdatePolicy.pendingReminderKeys(
                 autoCheckEnabled = autoCheckTranslationSourceEnabled,
                 fullCheckState = translationSourceCheckState,
@@ -352,7 +357,8 @@ class MainActivity : ComponentActivity() {
                 incrementalRelease = latestIncrementalRelease,
                 hasBasePack = hasBaseTranslationPack,
                 localVersion = currentLocalTranslationVersion,
-                acknowledgedKeys = acknowledgedTranslationUpdateKeys
+                acknowledgedKeys = acknowledgedTranslationUpdateKeys,
+                incrementalPlan = pendingPlan
             )
             val showTranslationUpdateBadge = pendingTranslationReminderKeys.isNotEmpty()
 
@@ -458,17 +464,18 @@ class MainActivity : ComponentActivity() {
                 }
                 Thread {
                     val result = runCatching {
-                        multiSourceGitHubClient.fetchLatestPackRelease(
-                            releaseUrl = TranslationSourceStore.MEOWPHISTO_RELEASES_URL,
-                            mode = GitHubPackAssetMode.INCREMENTAL_PATCH
-                        )
+                        val seen = preferences.getStringSet(KEY_SEEN_PATCHES, null).orEmpty()
+                        multiSourceGitHubClient.fetchIncrementalCatalog(seen).also { catalog ->
+                            preferences.edit().putStringSet(KEY_SEEN_PATCHES,
+                                seen + catalog.patches.map { it.normalizedVersion }).apply()
+                        }
                     }
                     runOnUiThread {
                         result.fold(
-                            onSuccess = { release ->
+                            onSuccess = { catalog ->
                                 MultiSourceGitHubClient.markAutoIncrementalCheckCompleted(preferences)
-                                latestIncrementalRelease = release
-                                incrementalPatchState = IncrementalPatchUiState.Available(release)
+                                latestIncrementalRelease = catalog.latest
+                                incrementalPatchState = IncrementalPatchUiState.Available(catalog)
                             },
                             onFailure = { error ->
                                 PersistentDiagnosticLog.warn(
@@ -476,14 +483,10 @@ class MainActivity : ComponentActivity() {
                                     "MEOWPHISTO incremental patch check failed silent=$silent",
                                     error
                                 )
-                                incrementalPatchState = if (silent && latestIncrementalRelease != null) {
-                                    IncrementalPatchUiState.Available(latestIncrementalRelease!!)
-                                } else {
-                                    IncrementalPatchUiState.Error(
-                                        message = "获取增量补丁信息失败：${error.userMessage()}（请确认可访问 GitHub 后点击刷新）",
-                                        lastRelease = latestIncrementalRelease
-                                    )
-                                }
+                                incrementalPatchState = IncrementalPatchUiState.Error(
+                                    message = "获取增量补丁历史失败：${error.userMessage()}（请刷新后重试）",
+                                    lastRelease = latestIncrementalRelease
+                                )
                             }
                         )
                     }
@@ -1467,23 +1470,13 @@ class MainActivity : ComponentActivity() {
                     onCheckIncrementalPatchClick = {
                         checkMeowphistoIncrementalPatch(silent = false)
                     },
-                    onApplyIncrementalPatchClick = { release ->
-                        runTask("正在下载并叠加 MEOWPHISTO 增量补丁 ${release.tagName}...", TaskKind.Incremental) {
+                    onApplyIncrementalPatchClick = {
+                        val catalog = (incrementalPatchState as? IncrementalPatchUiState.Available)?.catalog
+                        if (catalog != null) runTask("正在补齐 MEOWPHISTO 增量至 ${catalog.latest.tagName}...", TaskKind.Incremental) {
                             val installer = createInstaller()
                             val basePatchDir = installer.resolveActivePatchDirectory()
                                 ?: throw IllegalStateException("请先导入任意全量汉化底包后再叠加增量更新")
-                            val downloaded = multiSourceGitHubClient.downloadAsset(
-                                release = release,
-                                destinationDirectory = translationCacheRoot.resolve("incremental-downloads")
-                            )
-                            val merged = geminiImporter.applyIncrementalPatchArchive(
-                                archiveFile = downloaded.file.toFile(),
-                                basePatchDir = basePatchDir,
-                                originalNameHint = release.assetName,
-                                fallbackVersion = release.normalizedVersion,
-                                fallbackNotice = null,
-                                sourceLabel = "MEOWPHISTO 增量补丁 (${release.tagName})"
-                            )
+                            val merged = geminiImporter.catchUp(basePatchDir, catalog, multiSourceGitHubClient)
                             pendingGameRestartForNewIndex = true
                             if (translationEnabled) {
                                 val summary = installer.activateRedirect(
@@ -2225,6 +2218,7 @@ class MainActivity : ComponentActivity() {
         private const val KEY_AUTO_CHECK_TRANSLATION_SOURCE = "auto_check_translation_source_updates"
         private const val KEY_FORCE_OPENGL_ES = "force_opengl_es_compat"
         private const val KEY_LAST_TRANSLATION_SOURCE_CHECK_MS = "last_translation_source_auto_check_ms"
+        private const val KEY_SEEN_PATCHES = "meowphisto_observed_patch_versions"
         private const val KEY_ACK_TRANSLATION_UPDATE_KEYS = "ack_translation_source_update_keys"
         private const val KEY_NOTIFICATION_PERMISSION_REQUESTED = "notification_permission_requested"
         private const val LEGACY_KEY_RELAY_BASE_URL = "relay_base_url"

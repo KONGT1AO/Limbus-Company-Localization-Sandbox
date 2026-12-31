@@ -144,7 +144,8 @@ internal object TranslationSourceUpdatePolicy {
         incrementalRelease: GitHubPackReleaseInfo?,
         hasBasePack: Boolean,
         localVersion: String?,
-        acknowledgedKeys: Set<String>
+        acknowledgedKeys: Set<String>,
+        incrementalPlan: IncrementalPlan? = null
     ): Set<String> {
         if (!autoCheckEnabled) return emptySet()
         val pending = linkedSetOf<String>()
@@ -158,7 +159,8 @@ internal object TranslationSourceUpdatePolicy {
         if (hasBasePack && incrementalRelease != null) {
             val incVersion = incrementalRelease.normalizedVersion.ifBlank { incrementalRelease.tagName }
             val incKey = incrementalUpdateKey(incrementalRelease)
-            if (isRemoteVersionNewer(incVersion, localVersion) && incKey !in acknowledgedKeys) {
+            val needsPatch = incrementalPlan?.canApply ?: isRemoteVersionNewer(incVersion, localVersion)
+            if (needsPatch && incKey !in acknowledgedKeys) {
                 pending += incKey
             }
         }
